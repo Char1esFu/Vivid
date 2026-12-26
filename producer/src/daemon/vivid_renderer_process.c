@@ -19,11 +19,6 @@ typedef struct
     size_t payload_length;
 } VividRendererOutboxItem;
 
-typedef struct
-{
-    VividRendererProcessFrame frame;
-} VividRendererQueuedFrame;
-
 struct _VividRendererProcess
 {
     const VividRendererDescriptor* descriptor;
@@ -34,6 +29,7 @@ struct _VividRendererProcess
     gint pidfd;
     pid_t process_group;
     gint socket_fd;
+    VividRendererPacket incoming;
     gint log_fd;
     gboolean reaped;
     gboolean top_reaped;
@@ -48,7 +44,7 @@ struct _VividRendererProcess
     guint64 init_request_id;
     guint64 negotiate_request_id;
     guint64 quiesce_request_id;
-    guint64 shutdown_request_id;
+    guint64 retired_pool_generation;
     gboolean hello_seen;
     gboolean ready_seen;
     gboolean format_caps_seen;
@@ -67,7 +63,9 @@ struct _VividRendererProcess
     gint timeline_fd;
     gint timeline_drm_fd;
     guint32 timeline_handle;
-    GQueue frames;
+    VividRendererProcessFrame frames[VIVID_RENDERER_MAX_POOL_BUFFERS];
+    guint frame_head;
+    guint frame_count;
     guint64 last_frame_sequence;
     guint64 last_release_point;
     GMutex timeline_lock;
@@ -564,7 +562,7 @@ store_pool(VividRendererProcess* process, VividRendererPacket* packet)
         packet->payload + VIVID_RENDERER_BIND_BUFFERS_FLAGS_OFFSET);
     pool.modifier = vivid_renderer_wire_read_u64(
         packet->payload + VIVID_RENDERER_BIND_BUFFERS_MODIFIER_OFFSET);
-    if (pool.generation == 0 || pool.width == 0 || pool.height == 0 ||
+    if (pool.generation <= process->retired_pool_generation || !pool.width || !pool.height ||
         pool.n_buffers == 0 || pool.n_buffers > VIVID_RENDERER_MAX_POOL_BUFFERS ||
         plane_count == 0 || plane_count > VIVID_RENDERER_MAX_PLANES ||
         pool.memory_source > VIVID_RENDERER_MEMORY_SOURCE_DMABUF_HEAP_RESERVED) {
@@ -610,32 +608,17 @@ vivid_renderer_process_frame_clear(VividRendererProcessFrame* frame)
     frame->acquire_sync_fd = -1;
 }
 
-static void
-queued_frame_free(VividRendererQueuedFrame* queued)
-{
-    if (!queued)
-        return;
-    vivid_renderer_process_frame_clear(&queued->frame);
-    g_free(queued);
-}
-
 static gboolean
 store_frame(VividRendererProcess* process, VividRendererPacket* packet)
 {
-    /*
-     * A correct worker cannot have more unpublished frames than negotiated
-     * pool slots because each slot remains timeline-owned until the consumer
-     * releases it. Enforce that invariant before stealing the acquire fence so
-     * a malformed or compromised worker cannot turn the daemon queue into
-     * unbounded memory and FD growth.
-     */
-    if (process->pool.n_buffers == 0 ||
-        g_queue_get_length(&process->frames) >= process->pool.n_buffers) {
+    /* Each outstanding frame owns a pool slot until release. The pool size
+     * bounds the FIFO even if a worker publishes faster than we consume. */
+    if (process->frame_count >= process->pool.n_buffers)
         return FALSE;
-    }
 
-    VividRendererQueuedFrame* queued = g_new0(VividRendererQueuedFrame, 1);
-    queued->frame = (VividRendererProcessFrame) {
+    const guint tail = (process->frame_head + process->frame_count) % G_N_ELEMENTS(process->frames);
+    VividRendererProcessFrame* frame = &process->frames[tail];
+    *frame = (VividRendererProcessFrame) {
         .pool_generation = vivid_renderer_wire_read_u64(
             packet->payload + VIVID_RENDERER_FRAME_READY_POOL_GENERATION_OFFSET),
         .buffer_index = vivid_renderer_wire_read_u32(
@@ -650,18 +633,17 @@ store_frame(VividRendererProcess* process, VividRendererPacket* packet)
             packet->payload + VIVID_RENDERER_FRAME_READY_RELEASE_POINT_OFFSET),
         .acquire_sync_fd = vivid_renderer_packet_steal_fd(packet, 0),
     };
-    if (queued->frame.pool_generation != process->pool.generation ||
-        queued->frame.buffer_index >= process->pool.n_buffers ||
-        queued->frame.sequence == 0 || queued->frame.release_point == 0 ||
-        queued->frame.acquire_sync_fd < 0 ||
-        queued->frame.sequence <= process->last_frame_sequence ||
-        queued->frame.release_point <= process->last_release_point) {
-        queued_frame_free(queued);
+    if (frame->pool_generation != process->pool.generation ||
+        frame->buffer_index >= process->pool.n_buffers ||
+        frame->acquire_sync_fd < 0 ||
+        frame->sequence <= process->last_frame_sequence ||
+        frame->release_point <= process->last_release_point) {
+        vivid_renderer_process_frame_clear(frame);
         return FALSE;
     }
-    process->last_frame_sequence = queued->frame.sequence;
-    process->last_release_point = queued->frame.release_point;
-    g_queue_push_tail(&process->frames, queued);
+    process->last_frame_sequence = frame->sequence;
+    process->last_release_point = frame->release_point;
+    process->frame_count++;
     return TRUE;
 }
 
@@ -764,7 +746,7 @@ process_accept_packet(VividRendererProcess* process, VividRendererPacket* packet
                     process->pool.generation,
                     process->last_frame_sequence,
                     process->last_release_point,
-                    g_queue_get_length(&process->frames));
+                    process->frame_count);
         }
         if (!process->first_frame_seen) {
             process->first_frame_seen = TRUE;
@@ -815,20 +797,17 @@ process_socket_ready(gint fd, GIOCondition condition, gpointer user_data)
     if (fd != process->socket_fd)
         return G_SOURCE_REMOVE;
 
+    VividRendererPacket* packet = &process->incoming;
     for (;;) {
-        VividRendererPacket packet;
-        vivid_renderer_packet_init(&packet);
         const int result = vivid_renderer_transport_receive(
             process->socket_fd,
             process->instance_id,
             VIVID_RENDERER_DIRECTION_WORKER_TO_DAEMON,
-            &packet);
-        if (result == VIVID_RENDERER_TRANSPORT_WOULD_BLOCK) {
-            vivid_renderer_packet_clear(&packet);
+            packet);
+        if (result == VIVID_RENDERER_TRANSPORT_WOULD_BLOCK)
             break;
-        }
         if (result == VIVID_RENDERER_TRANSPORT_EOF) {
-            vivid_renderer_packet_clear(&packet);
+            vivid_renderer_packet_clear(packet);
             if (process->state == VIVID_RENDERER_PROCESS_SHUTTING_DOWN) {
                 g_message("VividRendererProcess: route=%s instance=%" G_GUINT64_FORMAT
                           " renderer=%s pid=%d IPC closed after SHUTDOWN; awaiting pidfd",
@@ -843,16 +822,16 @@ process_socket_ready(gint fd, GIOCondition condition, gpointer user_data)
             return G_SOURCE_REMOVE;
         }
         if (result < 0) {
-            vivid_renderer_packet_clear(&packet);
+            vivid_renderer_packet_clear(packet);
             g_autofree gchar* reason =
                 g_strdup_printf("renderer IPC protocol transaction failed: %s",
                                 g_strerror(-result));
             process_fail(process, reason);
             return G_SOURCE_REMOVE;
         }
-        if (!process_accept_packet(process, &packet)) {
-            const guint16 opcode = packet.header.opcode;
-            vivid_renderer_packet_clear(&packet);
+        if (!process_accept_packet(process, packet)) {
+            const guint16 opcode = packet->header.opcode;
+            vivid_renderer_packet_clear(packet);
             g_autofree gchar* reason =
                 g_strdup_printf("renderer IPC message 0x%04x violates lifecycle state %s",
                                 opcode,
@@ -862,12 +841,13 @@ process_socket_ready(gint fd, GIOCondition condition, gpointer user_data)
         }
         if (process->observer.packet_received) {
             process->observer.packet_received(process,
-                                              &packet,
+                                              packet,
                                               process->observer_data);
         }
-        vivid_renderer_packet_clear(&packet);
-        if (process->socket_fd < 0)
+        if (process->socket_fd < 0) {
+            vivid_renderer_packet_clear(packet);
             return G_SOURCE_REMOVE;
+        }
     }
 
     if ((condition & (G_IO_ERR | G_IO_NVAL)) != 0) {
@@ -1099,11 +1079,18 @@ process_group_exists(const VividRendererProcess* process)
 }
 
 static void
+process_clear_pool(VividRendererProcess* process)
+{
+    VividRendererProcessFrame frame;
+    while (vivid_renderer_process_take_frame(process, &frame))
+        vivid_renderer_process_frame_clear(&frame);
+    vivid_renderer_process_pool_clear(&process->pool);
+}
+
+static void
 process_close_runtime_resources(VividRendererProcess* process)
 {
-    while (!g_queue_is_empty(&process->frames))
-        queued_frame_free(g_queue_pop_head(&process->frames));
-    vivid_renderer_process_pool_clear(&process->pool);
+    process_clear_pool(process);
     g_mutex_lock(&process->timeline_lock);
     if (process->timeline_handle != 0 && process->timeline_drm_fd >= 0)
         (void)drmSyncobjDestroy(process->timeline_drm_fd, process->timeline_handle);
@@ -1290,6 +1277,7 @@ vivid_renderer_process_new_spawned(
     g_return_val_if_fail(socket_fd >= 0 && log_fd >= 0, NULL);
 
     VividRendererProcess* process = g_new0(VividRendererProcess, 1);
+    vivid_renderer_packet_init(&process->incoming);
     process->descriptor = descriptor;
     process->route_id = g_strdup(route_id);
     process->identity_hash = g_strdup(identity_hash);
@@ -1311,7 +1299,6 @@ vivid_renderer_process_new_spawned(
         process->observer = *observer;
     process->observer_data = observer_data;
     g_queue_init(&process->outbox);
-    g_queue_init(&process->frames);
     g_mutex_init(&process->timeline_lock);
     process_pool_init(&process->pool);
     process->partial_log_line = g_string_new(NULL);
@@ -1378,6 +1365,7 @@ vivid_renderer_process_free(VividRendererProcess* process)
     g_free(process->actual_render_node);
     g_free(process->expected_render_node);
     g_free(process->identity_hash);
+    vivid_renderer_packet_clear(&process->incoming);
     g_free(process->route_id);
     g_free(process);
 }
@@ -1481,6 +1469,7 @@ vivid_renderer_process_send_runtime(VividRendererProcess* process,
         opcode == VIVID_RENDERER_MSG_INIT ||
         opcode == VIVID_RENDERER_MSG_NEGOTIATE_BUFFERS ||
         opcode == VIVID_RENDERER_MSG_QUIESCE ||
+        opcode == VIVID_RENDERER_MSG_RESUME ||
         opcode == VIVID_RENDERER_MSG_SHUTDOWN ||
         (process->state != VIVID_RENDERER_PROCESS_NEGOTIATING &&
          process->state != VIVID_RENDERER_PROCESS_WAIT_FIRST_FRAME &&
@@ -1534,33 +1523,36 @@ vivid_renderer_process_request_quiesce(VividRendererProcess* process,
     return TRUE;
 }
 
-void
-vivid_renderer_process_mark_unbinding(VividRendererProcess* process)
-{
-    if (process && process->state == VIVID_RENDERER_PROCESS_QUIESCING)
-        process_transition(process, VIVID_RENDERER_PROCESS_UNBINDING);
-}
-
 gboolean
-vivid_renderer_process_request_shutdown(VividRendererProcess* process,
-                                        GError** error)
+vivid_renderer_process_finish_unbind(VividRendererProcess* process,
+                                     gboolean resize,
+                                     GError** error)
 {
     if (!process || process->state != VIVID_RENDERER_PROCESS_UNBINDING) {
         g_set_error_literal(error,
                             G_IO_ERROR,
                             G_IO_ERROR_PENDING,
-                            "renderer process cannot shut down before unbinding");
+                            "renderer process has not quiesced");
         return FALSE;
     }
-    if (!send_required_request(process,
-                               VIVID_RENDERER_MSG_SHUTDOWN,
-                               NULL,
-                               0,
-                               &process->shutdown_request_id,
-                               error)) {
+    /* Only opt-in workers can accept a new pool after QUIESCED. Older
+     * workers keep the original SHUTDOWN transaction on every resize. */
+    const gboolean resume = resize &&
+        (process->pool.flags & VIVID_RENDERER_BUFFER_FLAG_RENEGOTIABLE);
+    const guint16 command = resume ? VIVID_RENDERER_MSG_RESUME : VIVID_RENDERER_MSG_SHUTDOWN;
+    if (!send_required_request(process, command, NULL, 0, NULL, error))
         return FALSE;
+
+    if (resume) {
+        /* The owner has signaled all accepted releases. Drop the old fds
+         * and unread frames but preserve the process-wide timeline and
+         * sequence counters across the next buffer negotiation. */
+        process->retired_pool_generation = process->pool.generation;
+        process_clear_pool(process);
+        process_transition(process, VIVID_RENDERER_PROCESS_NEGOTIATING);
+    } else {
+        process_transition(process, VIVID_RENDERER_PROCESS_SHUTTING_DOWN);
     }
-    process_transition(process, VIVID_RENDERER_PROCESS_SHUTTING_DOWN);
     return TRUE;
 }
 
@@ -1719,21 +1711,20 @@ gboolean
 vivid_renderer_process_take_frame(VividRendererProcess* process,
                                   VividRendererProcessFrame* out_frame)
 {
-    if (!process || !out_frame)
+    if (!process || !out_frame || process->frame_count == 0)
         return FALSE;
-    VividRendererQueuedFrame* queued = g_queue_pop_head(&process->frames);
-    if (!queued)
-        return FALSE;
-    *out_frame = queued->frame;
-    queued->frame.acquire_sync_fd = -1;
-    g_free(queued);
+    VividRendererProcessFrame* frame = &process->frames[process->frame_head];
+    *out_frame = *frame;
+    frame->acquire_sync_fd = -1;
+    process->frame_head = (process->frame_head + 1) % G_N_ELEMENTS(process->frames);
+    process->frame_count--;
     return TRUE;
 }
 
 guint
 vivid_renderer_process_pending_frame_count(const VividRendererProcess* process)
 {
-    return process ? process->frames.length : 0;
+    return process ? process->frame_count : 0;
 }
 
 guint64

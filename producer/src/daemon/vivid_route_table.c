@@ -1,131 +1,110 @@
 #include "vivid_route_table.h"
 
-#include <math.h>
-
-#define OUTPUT_MAX_DIMENSION 8192u
-
-typedef struct
+RenderRoute*
+vivid_route_find_independent(const GPtrArray* routes, const Output* output)
 {
-    gpointer     opaque_client;
-    RenderRoute* route;
-} OutputRouteSlot;
+    /* Consumer IDs are connection-local. The display key identifies the
+     * configured wallpaper across connections and monitor reordering. */
+    RenderRoute* current = output->route;
+    if (current && !current->clone_route &&
+        g_strcmp0(current->display_key, output->display_key) == 0)
+        return current;
 
-static void
-output_set_route(Output* output, RenderRoute* route)
-{
-    if (!output)
-        return;
-
-    ((OutputRouteSlot*)output)->route = route;
-}
-
-void
-vivid_route_table_init(VividRouteTable* table)
-{
-    if (!table)
-        return;
-
-    table->links = g_ptr_array_new_with_free_func(route_link_free);
-    table->next_link_id = 0;
-}
-
-void
-vivid_route_table_clear(VividRouteTable* table)
-{
-    if (!table)
-        return;
-
-    g_clear_pointer(&table->links, g_ptr_array_unref);
-    table->next_link_id = 0;
-}
-
-void
-route_link_free(gpointer data)
-{
-    RouteLink* link = data;
-    if (!link)
-        return;
-    g_free(link);
-}
-
-RouteLink*
-route_link_for_output(VividRouteTable* table, const Output* output)
-{
-    if (!table || !output || !table->links)
-        return NULL;
-
-    for (guint i = 0; i < table->links->len; i++) {
-        RouteLink* link = g_ptr_array_index(table->links, i);
-        if (link && link->output == output)
-            return link;
+    for (guint i = 0; i < routes->len; i++) {
+        RenderRoute* route = g_ptr_array_index(routes, i);
+        if (!route->clone_route && g_strcmp0(route->display_key, output->display_key) == 0)
+            return route;
     }
-
     return NULL;
 }
 
-guint
-route_link_count_for_route(VividRouteTable* table, const RenderRoute* route)
+void
+vivid_route_detach(Output* output)
 {
-    if (!table || !route || !table->links)
-        return 0;
+    if (!output->route)
+        return;
 
-    guint count = 0;
-    for (guint i = 0; i < table->links->len; i++) {
-        RouteLink* link = g_ptr_array_index(table->links, i);
-        if (link && link->route == route && link->enabled)
-            count++;
-    }
-
-    return count;
+    g_ptr_array_remove(output->route->outputs, output);
+    output->route = NULL;
 }
 
 void
-route_link_detach_output(VividRouteTable* table, Output* output)
+vivid_route_attach(RenderRoute* route, Output* output)
 {
-    if (!table || !output || !table->links)
+    if (output->route == route)
         return;
 
-    for (gint i = (gint)table->links->len - 1; i >= 0; i--) {
-        RouteLink* link = g_ptr_array_index(table->links, (guint)i);
-        if (!link || link->output != output)
-            continue;
-        g_ptr_array_remove_index(table->links, (guint)i);
-        output_set_route(output, NULL);
-        return;
-    }
-
-    output_set_route(output, NULL);
+    vivid_route_detach(output);
+    g_clear_handle_id(&route->orphan_reap_source_id, g_source_remove);
+    g_ptr_array_add(route->outputs, output);
+    output->route = route;
 }
 
-RouteLink*
-route_link_attach(VividRouteTable* table, Output* output, RenderRoute* route)
+VividWindowFacts*
+vivid_outputs_evaluate_policy(const GPtrArray*           outputs,
+                              const VividProducerConfig* config,
+                              JsonObject*                report)
 {
-    if (!table || !output || !route)
+    if (!report || outputs->len == 0)
         return NULL;
 
-    RouteLink* existing = route_link_for_output(table, output);
-    if (existing && existing->route == route) {
-        output_set_route(output, route);
-        producer_route_cancel_orphan_reap(route);
-        return existing;
+    g_autofree VividOutputIndexEntry* entries = g_new(VividOutputIndexEntry, outputs->len);
+    for (guint i = 0; i < outputs->len; i++) {
+        const Output* output = g_ptr_array_index(outputs, i);
+        entries[i] = (VividOutputIndexEntry) {
+            .monitor_index = output->monitor_index,
+            .output_id = output->output_id,
+            .display_key = output->reported_display_key
+                ? output->reported_display_key : output->display_key,
+        };
     }
 
-    if (!table->links)
-        vivid_route_table_init(table);
+    /* The parser returns one entry per output in input order, including
+     * zero flags for displays omitted from the current report. */
+    VividWindowFacts* facts = vivid_window_facts_parse(
+        report, entries, outputs->len, config->application_rules->len > 0);
+    for (guint i = 0; i < outputs->len; i++) {
+        Output* output = g_ptr_array_index(outputs, i);
+        const VividOutputWindowFacts* state =
+            &g_array_index(facts->outputs, VividOutputWindowFacts, i);
+        VividAutoPolicy effective;
+        vivid_producer_config_effective_auto_policy(config, output->display_key, &effective);
+        output->window_state_flags = state->flags;
+        output->policy = vivid_auto_policy_evaluate(&effective, config->application_rules,
+                                                    state, &facts->session);
+    }
+    return facts;
+}
 
-    route_link_detach_output(table, output);
+VividRoutePolicy
+vivid_route_update_policy(const GPtrArray* routes)
+{
+    VividRoutePolicy policy = { 0 };
+    /* Pause-per-monitor affects the whole shared renderer on a clone. Gather
+     * global decisions first so route order cannot affect the result. */
+    for (guint i = 0; i < routes->len; i++) {
+        const RenderRoute* route = g_ptr_array_index(routes, i);
+        for (guint j = 0; j < route->outputs->len; j++) {
+            const Output* output = g_ptr_array_index(route->outputs, j);
+            policy.mute |= output->policy.global_mute;
+            policy.stop |= output->policy.global_stop;
+            policy.pause |= output->policy.global_pause ||
+                (route->clone_route && output->policy.route_pause);
+        }
+    }
 
-    RouteLink* link = g_new0(RouteLink, 1);
-    link->link_id = ++table->next_link_id;
-    link->route = route;
-    link->output = output;
-    link->enabled = TRUE;
-    link->clear_rgba[0] = 0.0f;
-    link->clear_rgba[1] = 0.0f;
-    link->clear_rgba[2] = 0.0f;
-    link->clear_rgba[3] = 1.0f;
-    g_ptr_array_add(table->links, link);
-    output_set_route(output, route);
-    producer_route_cancel_orphan_reap(route);
-    return link;
+    for (guint i = 0; i < routes->len; i++) {
+        RenderRoute* route = g_ptr_array_index(routes, i);
+        gboolean paused = policy.pause;
+        VividAutoAction action = VIVID_AUTO_ACTION_NONE;
+        for (guint j = 0; j < route->outputs->len; j++) {
+            const Output* output = g_ptr_array_index(route->outputs, j);
+            action = MAX(action, output->policy.action);
+            paused |= output->policy.route_pause;
+        }
+        policy.route_pause_changed |= route->policy_paused != paused;
+        route->policy_paused = paused;
+        route->synthesized_action = action;
+    }
+    return policy;
 }

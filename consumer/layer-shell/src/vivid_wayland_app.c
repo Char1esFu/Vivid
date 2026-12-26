@@ -91,13 +91,30 @@ vivid_wayland_app_find_output_by_consumer_id(VividWaylandApp* app, uint32_t cons
     return NULL;
 }
 
-static void
-close_generation_gpu(VividWaylandOutput* output, VividWaylandGeneration* generation)
+void
+vivid_wayland_output_discard_frame(VividWaylandOutput* output, const char* reason)
 {
-    if (!output || !generation)
+    if (!output->pending_buffer)
         return;
+    vivid_wayland_signal_release_syncobj(output->generation.drm_fd,
+                                        output->pending_release_fd,
+                                        reason);
+    vivid_wayland_close_fd(&output->pending_acquire_fd);
+    vivid_wayland_close_fd(&output->pending_release_fd);
+    output->pending_buffer = NULL;
+}
+
+void
+vivid_wayland_output_retire_generation(VividWaylandOutput* output, const char* reason)
+{
+    VividWaylandGeneration* generation = &output->generation;
+    if (!generation->id)
+        return;
+
+    vivid_wayland_output_discard_frame(output, reason);
     if (output->egl_surface != EGL_NO_SURFACE)
         vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface);
+    vivid_wayland_close_fd(&generation->drm_fd);
     for (uint32_t i = 0; i < generation->n_buffers; i++) {
         VividWaylandBoundBuffer* buffer = &generation->buffers[i];
         for (uint32_t p = 0; p < buffer->n_planes; p++)
@@ -108,56 +125,7 @@ close_generation_gpu(VividWaylandOutput* output, VividWaylandGeneration* generat
         }
         vivid_wayland_egl_destroy_image(&output->app->egl, &buffer->egl_image);
     }
-    generation->n_buffers = 0;
-    generation->retired = true;
-}
-
-void
-vivid_wayland_output_retire_generation(VividWaylandOutput* output, uint64_t generation_id)
-{
-    if (!output)
-        return;
-    if (output->pending_frame && output->pending_generation == generation_id) {
-        VividWaylandGeneration* generation = NULL;
-        for (uint32_t i = 0; i < output->n_generations; i++) {
-            if (output->generations[i].id == generation_id)
-                generation = &output->generations[i];
-        }
-        if (generation)
-            vivid_wayland_signal_release_syncobj(generation->render_node,
-                                                 output->pending_release_fd,
-                                                 "generation-retired");
-        vivid_wayland_close_fd(&output->pending_acquire_fd);
-        vivid_wayland_close_fd(&output->pending_release_fd);
-        output->pending_frame = false;
-    }
-    for (uint32_t i = 0; i < output->n_generations; i++) {
-        if (output->generations[i].id == generation_id)
-            close_generation_gpu(output, &output->generations[i]);
-    }
-}
-
-void
-vivid_wayland_output_retire_generations(VividWaylandOutput* output, const char* reason)
-{
-    if (!output)
-        return;
-    if (output->pending_frame) {
-        for (uint32_t i = 0; i < output->n_generations; i++) {
-            if (output->generations[i].id == output->pending_generation) {
-                vivid_wayland_signal_release_syncobj(output->generations[i].render_node,
-                                                     output->pending_release_fd,
-                                                     reason);
-                break;
-            }
-        }
-        vivid_wayland_close_fd(&output->pending_acquire_fd);
-        vivid_wayland_close_fd(&output->pending_release_fd);
-        output->pending_frame = false;
-    }
-    for (uint32_t i = 0; i < output->n_generations; i++)
-        close_generation_gpu(output, &output->generations[i]);
-    output->n_generations = 0;
+    *generation = (VividWaylandGeneration) { .drm_fd = -1 };
 }
 
 void
@@ -167,7 +135,7 @@ vivid_wayland_output_destroy_layer(VividWaylandOutput* output)
         return;
     if (output->app)
         vivid_wayland_input_output_destroying(output->app, output);
-    vivid_wayland_output_retire_generations(output, "layer-destroy");
+    vivid_wayland_output_retire_generation(output, "layer-destroy");
     if (output->frame_callback) {
         wl_callback_destroy(output->frame_callback);
         output->frame_callback = NULL;
@@ -265,26 +233,6 @@ vivid_wayland_output_ensure_egl(VividWaylandOutput* output)
         wl_display_flush(output->app->display);
     }
     apply_surface_scale(output);
-}
-
-static VividWaylandGeneration*
-live_generation(VividWaylandOutput* output, uint64_t id)
-{
-    for (uint32_t i = 0; i < output->n_generations; i++) {
-        if (output->generations[i].id == id && !output->generations[i].retired)
-            return &output->generations[i];
-    }
-    return NULL;
-}
-
-static VividWaylandBoundBuffer*
-live_buffer(VividWaylandGeneration* generation, uint32_t index)
-{
-    for (uint32_t i = 0; i < generation->n_buffers; i++) {
-        if (generation->buffers[i].index == index)
-            return &generation->buffers[i];
-    }
-    return NULL;
 }
 
 static uint64_t
@@ -432,6 +380,21 @@ present_timeout_ms(const VividWaylandApp* app)
     return timeout_ms;
 }
 
+/* A configured surface stays mapped so it can receive size changes even
+ * without a wallpaper. Only painted content should obscure or intercept
+ * input to the desktop below it. Both regions take effect on the next swap. */
+static void
+set_wallpaper_regions(VividWaylandOutput* output, bool visible)
+{
+    struct wl_region* region = wl_compositor_create_region(output->app->compositor);
+    if (visible)
+        wl_region_add(region, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_set_input_region(output->surface, region);
+    wl_surface_set_opaque_region(output->surface, region);
+    wl_region_destroy(region);
+    output->showing_wallpaper = visible;
+}
+
 static void
 flush_pending_swaps(VividWaylandApp* app)
 {
@@ -445,7 +408,7 @@ flush_pending_swaps(VividWaylandApp* app)
 void
 vivid_wayland_output_present(VividWaylandOutput* output)
 {
-    if (!output || !output->app || !output->pending_frame)
+    if (!output || !output->app || !output->pending_buffer)
         return;
     vivid_wayland_output_ensure_egl(output);
     if (output->egl_surface == EGL_NO_SURFACE)
@@ -453,19 +416,8 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface))
         return;
 
-    VividWaylandGeneration* generation = live_generation(output, output->pending_generation);
-    VividWaylandBoundBuffer* buffer =
-        generation ? live_buffer(generation, output->pending_buffer) : NULL;
-    if (!generation || !buffer) {
-        vivid_wayland_signal_release_syncobj(generation ? generation->render_node : "",
-                                             output->pending_release_fd,
-                                             "present-missing-buffer");
-        vivid_wayland_close_fd(&output->pending_acquire_fd);
-        vivid_wayland_close_fd(&output->pending_release_fd);
-        output->pending_frame = false;
-        return;
-    }
-
+    VividWaylandGeneration* generation = &output->generation;
+    VividWaylandBoundBuffer* buffer = output->pending_buffer;
     char context[128];
     snprintf(context,
              sizeof(context),
@@ -476,89 +428,58 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     bool acquired =
         vivid_wayland_egl_wait_acquire(&output->app->egl, &output->pending_acquire_fd, context);
     if (!acquired) {
-        vivid_wayland_signal_release_syncobj(generation->render_node, output->pending_release_fd,
-                                             "acquire-wait-failed");
-        vivid_wayland_close_fd(&output->pending_acquire_fd);
-        vivid_wayland_close_fd(&output->pending_release_fd);
-        output->pending_frame = false;
+        vivid_wayland_output_discard_frame(output, "acquire-wait-failed");
         return;
     }
     vivid_wayland_close_fd(&output->pending_acquire_fd);
 
     if (!buffer->import_attempted) {
         buffer->import_attempted = true;
-        VividWaylandDmaBufImport import = {
+        const VividEglDmaBuf import = {
             .fourcc = generation->fourcc,
             .modifier = generation->modifier,
             .width = generation->width,
             .height = generation->height,
             .n_planes = buffer->n_planes,
+            .planes = buffer->planes,
         };
-        memcpy(import.planes, buffer->planes, sizeof(import.planes));
-        char error[256] = { 0 };
-        buffer->egl_image =
-            vivid_wayland_egl_import_image(&output->app->egl, &import, error, sizeof(error));
+        VividWaylandEgl* egl = &output->app->egl;
+        buffer->egl_image = vivid_egl_import_dmabuf(egl->display, egl->create_image, &import);
+        char error[256];
         if (buffer->egl_image == EGL_NO_IMAGE_KHR) {
+            snprintf(error, sizeof(error), "eglCreateImageKHR failed with EGL error 0x%x",
+                     eglGetError());
             vivid_wayland_producer_send_bind_failed(output->app, generation, 1, error);
-            vivid_wayland_signal_release_syncobj(generation->render_node,
-                                                 output->pending_release_fd,
-                                                 "import-failed");
-            vivid_wayland_close_fd(&output->pending_release_fd);
-            output->pending_frame = false;
-            vivid_wayland_output_retire_generation(output, generation->id);
+            vivid_wayland_output_retire_generation(output, "import-failed");
             return;
         }
         /* EGL retains the dma-buf; protocol fds can close. */
         for (uint32_t p = 0; p < buffer->n_planes; p++)
             vivid_wayland_close_fd(&buffer->planes[p].fd);
         buffer->gl_texture =
-            vivid_wayland_egl_create_texture(&output->app->egl, buffer->egl_image, error,
-                                             sizeof(error));
+            vivid_wayland_egl_create_texture(egl, buffer->egl_image,
+                                             &generation->texture_target, error, sizeof(error));
         if (!buffer->gl_texture) {
             vivid_wayland_producer_send_bind_failed(output->app, generation, 1, error);
-            vivid_wayland_signal_release_syncobj(generation->render_node,
-                                                 output->pending_release_fd,
-                                                 "texture-failed");
-            vivid_wayland_close_fd(&output->pending_release_fd);
-            output->pending_frame = false;
-            vivid_wayland_output_retire_generation(output, generation->id);
+            vivid_wayland_output_retire_generation(output, "texture-failed");
             return;
         }
     }
 
     int32_t surface_w = 0, surface_h = 0;
     vivid_wayland_output_buffer_size(output, &surface_w, &surface_h);
-    VividWaylandRect source = output->source;
-    VividWaylandRect dest = output->dest;
-    if (dest.w <= 0.0 || dest.h <= 0.0) {
-        dest.x = 0;
-        dest.y = 0;
-        dest.w = (double)surface_w;
-        dest.h = (double)surface_h;
-    }
-    if (source.w <= 0.0 || source.h <= 0.0) {
-        source.x = 0;
-        source.y = 0;
-        source.w = (double)generation->width;
-        source.h = (double)generation->height;
-    }
-
     bool drawn = vivid_wayland_egl_draw_frame(&output->app->egl,
                                               buffer->gl_texture,
+                                              generation->texture_target,
                                               surface_w,
                                               surface_h,
                                               generation->width,
                                               generation->height,
-                                              &source,
-                                              &dest,
-                                              output->clear_color);
+                                              &generation->layout);
     if (!drawn) {
         vivid_wayland_producer_send_bind_failed(output->app, generation, 2,
                                                 "EGL shadow-copy draw failed");
-        vivid_wayland_signal_release_syncobj(generation->render_node, output->pending_release_fd,
-                                             "draw-failed");
-        vivid_wayland_close_fd(&output->pending_release_fd);
-        output->pending_frame = false;
+        vivid_wayland_output_discard_frame(output, "draw-failed");
         return;
     }
 
@@ -577,19 +498,21 @@ vivid_wayland_output_present(VividWaylandOutput* output)
     int draw_fence_fd = vivid_wayland_egl_export_draw_fence(&output->app->egl, context);
     bool released = false;
     if (draw_fence_fd >= 0) {
-        released = vivid_wayland_attach_release_sync_file(generation->render_node,
-                                                          output->pending_release_fd,
-                                                          draw_fence_fd,
-                                                          "shadow-copy-fence");
+        released = vivid_wayland_finish_release(generation->drm_fd,
+                                                output->pending_release_fd,
+                                                draw_fence_fd,
+                                                "shadow-copy-fence");
         vivid_wayland_close_fd(&draw_fence_fd);
     }
     if (!released) {
         vivid_wayland_egl_wait_draw_idle(&output->app->egl);
-        vivid_wayland_signal_release_syncobj(generation->render_node, output->pending_release_fd,
+        vivid_wayland_signal_release_syncobj(generation->drm_fd, output->pending_release_fd,
                                              "shadow-copy-complete");
     }
     vivid_wayland_close_fd(&output->pending_release_fd);
-    output->pending_frame = false;
+    output->pending_buffer = NULL;
+    if (!output->showing_wallpaper)
+        set_wallpaper_regions(output, true);
     output->swap_pending = true;
     vivid_wayland_output_commit_swap(output);
 }
@@ -604,11 +527,20 @@ draw_clear_placeholder(VividWaylandOutput* output)
         return;
     int32_t surface_w = 0, surface_h = 0;
     vivid_wayland_output_buffer_size(output, &surface_w, &surface_h);
-    float clear[4] = { 0.02f, 0.02f, 0.04f, 1.0f };
-    vivid_wayland_egl_draw_frame(&output->app->egl, 0, surface_w, surface_h, 1, 1, NULL, NULL,
-                                 clear);
+    const VividWaylandLayout placeholder = { 0 };
+    vivid_wayland_egl_draw_frame(&output->app->egl, 0, GL_TEXTURE_2D,
+                                  surface_w, surface_h, 1, 1, &placeholder);
     output->swap_pending = true;
     vivid_wayland_output_commit_swap(output);
+}
+
+void
+vivid_wayland_output_clear(VividWaylandOutput* output)
+{
+    if (!output->showing_wallpaper)
+        return;
+    set_wallpaper_regions(output, false);
+    draw_clear_placeholder(output);
 }
 
 static void
@@ -636,13 +568,11 @@ handle_layer_configure(void* data,
                       output->configured_w,
                       output->configured_h,
                       serial);
-    if (first && output->app && output->app->initial_topology_ready)
-        vivid_wayland_producer_restart_for_topology(output->app, "layer surface configured");
     if (first)
         draw_clear_placeholder(output);
     else
         vivid_wayland_output_ensure_egl(output);
-    if (output->pending_frame)
+    if (output->pending_buffer)
         vivid_wayland_output_present(output);
     if (first && output->app && output->app->caps_sent)
         vivid_wayland_producer_register_outputs(output->app);
@@ -656,14 +586,11 @@ handle_layer_closed(void* data, struct zwlr_layer_surface_v1* layer)
     VividWaylandOutput* output = data;
     (void)layer;
     vivid_wayland_warn("layer closed for %s", output->name[0] ? output->name : "(unnamed)");
-    bool changed_topology = output->configured || output->registered;
+    if ((output->configured || output->registered) && output->app->initial_topology_ready)
+        vivid_wayland_producer_restart_for_topology(output->app, "layer surface closed");
     vivid_wayland_output_destroy_layer(output);
     output->layer_closed = true;
-    if (output->app) {
-        renumber_outputs(output->app);
-        if (changed_topology && output->app->initial_topology_ready)
-            vivid_wayland_producer_restart_for_topology(output->app, "layer surface closed");
-    }
+    renumber_outputs(output->app);
 }
 
 static const struct zwlr_layer_surface_v1_listener layer_listener = {
@@ -727,15 +654,7 @@ setup_layer_surface(VividWaylandOutput* output)
     zwlr_layer_surface_v1_set_exclusive_zone(output->layer_surface, -1);
     zwlr_layer_surface_v1_set_keyboard_interactivity(output->layer_surface, 0);
 
-    struct wl_region* input = wl_compositor_create_region(app->compositor);
-    wl_region_add(input, 0, 0, INT32_MAX, INT32_MAX);
-    wl_surface_set_input_region(output->surface, input);
-    wl_region_destroy(input);
-
-    struct wl_region* opaque = wl_compositor_create_region(app->compositor);
-    wl_region_add(opaque, 0, 0, INT32_MAX, INT32_MAX);
-    wl_surface_set_opaque_region(output->surface, opaque);
-    wl_region_destroy(opaque);
+    set_wallpaper_regions(output, false);
 
     if (app->viewporter)
         output->viewport = wp_viewporter_get_viewport(app->viewporter, output->surface);
@@ -845,13 +764,13 @@ handle_output_geometry(void* data,
     (void)physical_width;
     (void)physical_height;
     (void)subpixel;
-    bool changed = output->transform != transform;
+    (void)transform;
+    bool changed = false;
     if (!output->have_xdg_position) {
-        changed = changed || output->x != x || output->y != y;
+        changed = output->x != x || output->y != y;
         output->x = x;
         output->y = y;
     }
-    output->transform = transform;
     output->have_geometry = true;
     if ((!output->description[0]) && (make || model)) {
         snprintf(output->description,
@@ -977,11 +896,12 @@ add_output(VividWaylandApp* app,
     output->pending_acquire_fd = -1;
     output->pending_release_fd = -1;
     output->scale_int = 1;
-    output->clear_color[3] = 1.0f;
     /* wl_output.done was introduced in version 2; version 1 has no batch marker. */
     output->wl_done = advertised_version < 2;
     output->monitor_index = slot;
-    output->consumer_output_id = output->monitor_index + 1;
+    /* A hotplug can reuse a lower slot. Keep existing connection-local IDs
+     * stable while the monitor indices are renumbered for the new layout. */
+    output->consumer_output_id = slot + 1;
     wl_output_add_listener(wl_output, &output_listener, output);
     ensure_xdg_output(output);
     if (output->wl_done)
@@ -997,7 +917,9 @@ remove_output_by_name(VividWaylandApp* app, uint32_t registry_name)
         if (output->registry_name != registry_name)
             continue;
         vivid_wayland_log("output removed %s", output->name[0] ? output->name : "(unnamed)");
-        bool changed_topology = output->layer_surface || output->configured || output->registered;
+        if (app->initial_topology_ready &&
+            (output->layer_surface || output->configured || output->registered))
+            vivid_wayland_producer_restart_for_topology(app, "wl_output removed");
         vivid_wayland_output_destroy_layer(output);
         if (output->xdg_output) {
             zxdg_output_v1_destroy(output->xdg_output);
@@ -1009,8 +931,6 @@ remove_output_by_name(VividWaylandApp* app, uint32_t registry_name)
         }
         output->destroyed = true;
         renumber_outputs(app);
-        if (changed_topology && app->initial_topology_ready)
-            vivid_wayland_producer_restart_for_topology(app, "wl_output removed");
         return;
     }
 }
@@ -1069,10 +989,14 @@ renumber_outputs(VividWaylandApp* app)
 {
     uint32_t index = 0;
     for (uint32_t i = 0; i < app->n_outputs; i++) {
-        if (app->outputs[i].destroyed || app->outputs[i].layer_closed)
+        VividWaylandOutput* output = &app->outputs[i];
+        if (output->destroyed || output->layer_closed)
             continue;
-        app->outputs[i].monitor_index = index;
-        app->outputs[i].consumer_output_id = index + 1;
+        if (output->monitor_index != index) {
+            output->monitor_index = index;
+            if (output->registered)
+                vivid_wayland_producer_update_output(app, output);
+        }
         index++;
     }
 }
@@ -1145,7 +1069,7 @@ vivid_wayland_app_init(VividWaylandApp* app,
             continue;
         if (output->egl_surface == EGL_NO_SURFACE)
             draw_clear_placeholder(output);
-        if (output->pending_frame)
+        if (output->pending_buffer)
             vivid_wayland_output_present(output);
     }
 

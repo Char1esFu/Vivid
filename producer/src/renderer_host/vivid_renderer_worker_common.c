@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -22,7 +23,9 @@ resolve_expected_gpu(const VividRendererHostInit* init,
 {
     g_autofree gchar* render_node = byte_view_dup(&init->render_node);
     VividGpuDeviceList devices;
-    if (!vivid_gpu_devices_enumerate(&devices) ||
+    const VividGpuQuery query = init->renderer_kind == VIVID_RENDERER_KIND_SCENE
+        ? VIVID_GPU_QUERY_SCENE_CAPS : VIVID_GPU_QUERY_IDENTITY;
+    if (!vivid_gpu_devices_query(&devices, render_node, query) ||
         !vivid_gpu_devices_resolve(&devices, render_node, out_gpu)) {
         g_set_error(error,
                     G_IO_ERROR,
@@ -60,6 +63,7 @@ vivid_renderer_worker_common_init(VividRendererWorkerCommon* common,
     }
     memset(common, 0, sizeof(*common));
     common->drm_fd = -1;
+    common->signaled_sync_fd = -1;
     common->host = host;
     g_mutex_init(&common->release_lock);
     if (!resolve_expected_gpu(init,
@@ -262,6 +266,28 @@ vivid_renderer_worker_common_publish_handshake(
                                              error);
 }
 
+guint32
+vivid_renderer_worker_common_read_audio_samples(
+    const VividRendererPacket* packet,
+    gfloat samples[VIVID_RENDERER_MAX_AUDIO_SAMPLES],
+    GError** error)
+{
+    /* The transport has validated the count and payload length. Reject a
+     * malformed spectrum before passing any of it to the renderer. */
+    const guint32 count = vivid_renderer_wire_read_u32(
+        packet->payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_COUNT_OFFSET);
+    const guint8* values = packet->payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES;
+    for (guint32 i = 0; i < count; i++) {
+        samples[i] = vivid_renderer_wire_read_f32(values + i * sizeof(float));
+        if (!isfinite(samples[i]) || samples[i] < 0.0f) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                                "SET_AUDIO_SAMPLES contains an invalid sample");
+            return 0;
+        }
+    }
+    return count;
+}
+
 gboolean
 vivid_renderer_worker_common_parse_negotiation(
     const VividRendererPacket* packet,
@@ -315,11 +341,12 @@ vivid_renderer_worker_common_publish_pool(
     VividRendererWorkerCommon* common,
     guint64 request_id,
     const VividRendererWorkerNegotiation* negotiation,
-    const VividRendererWorkerPool* pool,
+    const VividProducerBufferSet* pool,
+    gboolean renegotiable,
     GError** error)
 {
     if (!common || !negotiation || !pool || pool->n_buffers == 0 ||
-        pool->n_buffers > VIVID_RENDERER_MAX_POOL_BUFFERS ||
+        pool->n_buffers > G_N_ELEMENTS(pool->buffers) ||
         pool->n_buffers != negotiation->pool_size ||
         pool->width != negotiation->width || pool->height != negotiation->height ||
         pool->fourcc != negotiation->fourcc || pool->modifier != negotiation->modifier) {
@@ -330,7 +357,8 @@ vivid_renderer_worker_common_publish_pool(
         return FALSE;
     }
     const guint32 plane_count = pool->buffers[0].n_planes;
-    if (plane_count == 0 || plane_count != negotiation->plane_count) {
+    if (plane_count == 0 || plane_count > G_N_ELEMENTS(pool->buffers[0].planes) ||
+        plane_count != negotiation->plane_count) {
         g_set_error(error,
                     G_IO_ERROR,
                     G_IO_ERROR_INVALID_DATA,
@@ -353,7 +381,7 @@ vivid_renderer_worker_common_publish_pool(
     const gsize payload_length = VIVID_RENDERER_BIND_BUFFERS_FIXED_BYTES +
         flat_count * VIVID_RENDERER_BUFFER_PLANE_BYTES;
     g_autofree guint8* payload = g_malloc0(payload_length);
-    const guint64 generation = ++common->pool_generation;
+    const guint64 generation = common->pool_generation + 1;
     vivid_renderer_wire_write_u64(payload +
                                       VIVID_RENDERER_BIND_BUFFERS_POOL_GENERATION_OFFSET,
                                   generation);
@@ -372,17 +400,17 @@ vivid_renderer_worker_common_publish_pool(
     vivid_renderer_wire_write_u32(payload +
                                       VIVID_RENDERER_BIND_BUFFERS_MEMORY_SOURCE_OFFSET,
                                   negotiation->memory_source);
-    vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_BIND_BUFFERS_FLAGS_OFFSET,
-                                  pool->premultiplied
-                                      ? VIVID_RENDERER_BUFFER_FLAG_PREMULTIPLIED
-                                      : 0u);
+    const guint32 flags =
+        (pool->premultiplied ? VIVID_RENDERER_BUFFER_FLAG_PREMULTIPLIED : 0u) |
+        (renegotiable ? VIVID_RENDERER_BUFFER_FLAG_RENEGOTIABLE : 0u);
+    vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_BIND_BUFFERS_FLAGS_OFFSET, flags);
     vivid_renderer_wire_write_u64(payload + VIVID_RENDERER_BIND_BUFFERS_MODIFIER_OFFSET,
                                   pool->modifier);
 
     gint fds[VIVID_RENDERER_MAX_FDS_PER_MESSAGE];
     size_t fd_count = 0;
     for (guint32 buffer_i = 0; buffer_i < pool->n_buffers; buffer_i++) {
-        const VividRendererWorkerBuffer* buffer = &pool->buffers[buffer_i];
+        const VividProducerBuffer* buffer = &pool->buffers[buffer_i];
         if (buffer->index != buffer_i || buffer->n_planes != plane_count) {
             g_set_error(error,
                         G_IO_ERROR,
@@ -395,8 +423,8 @@ vivid_renderer_worker_common_publish_pool(
             return FALSE;
         }
         for (guint32 plane_i = 0; plane_i < plane_count; plane_i++) {
-            const VividRendererWorkerPlane* plane = &buffer->planes[plane_i];
-            if (plane->fd < 0 || plane->stride == 0 || plane->size == 0) {
+            const VividProducerPlane* plane = &buffer->planes[plane_i];
+            if (plane->fd < 0 || plane->stride == 0 || buffer->size == 0) {
                 g_set_error(error,
                             G_IO_ERROR,
                             G_IO_ERROR_INVALID_DATA,
@@ -405,7 +433,7 @@ vivid_renderer_worker_common_publish_pool(
                             plane_i,
                             plane->fd,
                             plane->stride,
-                            plane->size);
+                            buffer->size);
                 return FALSE;
             }
             guint8* record = payload + VIVID_RENDERER_BIND_BUFFERS_FIXED_BYTES +
@@ -418,7 +446,7 @@ vivid_renderer_worker_common_publish_pool(
                 plane->offset);
             vivid_renderer_wire_write_u64(
                 record + VIVID_RENDERER_BUFFER_PLANE_SIZE_OFFSET,
-                plane->size);
+                buffer->size);
             fds[fd_count++] = plane->fd;
         }
     }
@@ -433,6 +461,7 @@ vivid_renderer_worker_common_publish_pool(
         return FALSE;
     }
     g_mutex_lock(&common->release_lock);
+    common->pool_generation = generation;
     common->pool_buffer_count = pool->n_buffers;
     memset(common->buffer_release_points,
            0,
@@ -504,9 +533,15 @@ vivid_renderer_worker_common_publish_frame(
                             "worker frame does not reference the active pool");
         return FALSE;
     }
-    if (*acquire_sync_fd < 0 &&
-        !create_signaled_sync_file(common, acquire_sync_fd, error)) {
-        return FALSE;
+    /* Synchronous copies still need an acquire fd on the wire. A signaled
+     * sync_file stays signaled and the host duplicates borrowed fds when
+     * queueing. Asynchronous submissions always supply their own fence. */
+    const gint* fence = acquire_sync_fd;
+    if (*acquire_sync_fd < 0) {
+        if (common->signaled_sync_fd < 0 &&
+            !create_signaled_sync_file(common, &common->signaled_sync_fd, error))
+            return FALSE;
+        fence = &common->signaled_sync_fd;
     }
     const guint64 release_point =
         vivid_renderer_release_timeline_allocate_point(&common->release_timeline);
@@ -537,14 +572,11 @@ vivid_renderer_worker_common_publish_frame(
                                       VIVID_RENDERER_FRAME_READY_RELEASE_POINT_OFFSET,
                                   release_point);
 
-    if (!vivid_renderer_host_publish_moved(common->host,
-                                           VIVID_RENDERER_MSG_FRAME_READY,
-                                           0,
-                                           payload,
-                                           sizeof(payload),
-                                           acquire_sync_fd,
-                                           1,
-                                           error)) {
+    const gboolean published = vivid_renderer_host_publish_borrowed(
+        common->host, VIVID_RENDERER_MSG_FRAME_READY, 0,
+        payload, sizeof(payload), fence, 1, error);
+    vivid_renderer_transport_close_fds(acquire_sync_fd, 1);
+    if (!published) {
         g_autoptr(GError) signal_error = NULL;
         if (!vivid_renderer_release_timeline_signal(&common->release_timeline,
                                                     release_point,
@@ -607,6 +639,7 @@ vivid_renderer_worker_common_clear(VividRendererWorkerCommon* common)
         vivid_renderer_release_timeline_clear(&common->release_timeline);
         common->release_timeline_initialized = FALSE;
     }
+    vivid_renderer_transport_close_fds(&common->signaled_sync_fd, 1);
     if (common->drm_fd >= 0) {
         close(common->drm_fd);
         common->drm_fd = -1;

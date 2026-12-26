@@ -23,13 +23,12 @@
 #include <QOpenGLContext>
 #include <QOpenGLExtraFunctions>
 #include <QQuickGraphicsConfiguration>
+#include <QQuickOpenGLUtils>
 #include <QQuickWindow>
-#include <QRunnable>
 #include <QScreen>
 #include <QSGRendererInterface>
 #include <QSGSimpleTextureNode>
 #include <QSGTransformNode>
-#include <QThread>
 #include <QVulkanInstance>
 #include <QWheelEvent>
 #include <QtGui/qopenglcontext_platform.h>
@@ -41,7 +40,7 @@
 
 #include <EGL/eglext.h>
 #include <GLES2/gl2ext.h>
-#ifdef VIVID_KDE_HAVE_GBM
+#ifdef VIVID_HAVE_GBM
 #include <gbm.h>
 #endif
 
@@ -49,9 +48,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <dlfcn.h>
 #include <fcntl.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/sysmacros.h>
@@ -60,11 +57,12 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
-#include <functional>
-#include <optional>
+#include <memory>
 #include <utility>
 #include <vector>
 
+#include "vivid_drm_sync.h"
+#include "vivid_gbm.h"
 #include "vivid_protocol_cpp.hpp"
 #include "vivid_protocol_meta.hpp"
 #include "vivid_protocol_json_fields.hpp"
@@ -73,32 +71,24 @@ namespace Proto = vivid::protocol;
 
 Q_LOGGING_CATEGORY(lcWallpaperKde, "wallpaper.display.kde")
 
+QString VividFrameInfo::description(const QString& reason) const
+{
+    const QString details = QStringLiteral("output=%1 generation=%2 buffer=%3 sequence=%4 target_us=%5")
+                                .arg(outputId)
+                                .arg(generation)
+                                .arg(bufferIndex)
+                                .arg(sequence)
+                                .arg(targetTimeUsec);
+    return reason.isEmpty() ? details : details + QLatin1Char(' ') + reason;
+}
+
 namespace
 {
-class FunctionRenderJob final : public QRunnable {
-public:
-    explicit FunctionRenderJob(std::function<void()> function)
-        : m_function(std::move(function))
-    {
-        setAutoDelete(true);
-    }
-
-    void run() override
-    {
-        if (m_function)
-            m_function();
-    }
-
-private:
-    std::function<void()> m_function;
-};
-
 constexpr quint64 DrmFormatModInvalid = (1ull << 56) - 1ull;
 constexpr quint64 DrmFormatModLinear = 0;
 
 constexpr const char BackendKdeEgl[] = "kde-qt6-egl-gl-texture-2d";
 constexpr const char BackendKdeVulkan[] = "kde-qt6-vulkan-shadow-image";
-constexpr const char BackendKdeUnsupported[] = "kde-qt6-unsupported";
 constexpr const char RendererQt6Egl[] = "qt6-egl-image";
 constexpr const char RendererQt6VulkanShadow[] = "qt6-vulkan-shadow-image";
 constexpr const char RendererNone[] = "none";
@@ -136,6 +126,7 @@ constexpr const char* VulkanDeviceExtensions[] = {
     "VK_KHR_external_memory_fd",
     "VK_EXT_external_memory_dma_buf",
     "VK_EXT_queue_family_foreign",
+    "VK_KHR_image_format_list",
     "VK_EXT_image_drm_format_modifier",
     "VK_KHR_external_semaphore",
     "VK_KHR_external_semaphore_fd",
@@ -207,14 +198,6 @@ QList<KScreen::OutputPtr> sortedEnabledOutputs(const KScreen::ConfigPtr& config)
     return enabledOutputs;
 }
 
-QList<QByteArray> vulkanDeviceExtensionNames()
-{
-    QList<QByteArray> extensions;
-    for (const char* extension : VulkanDeviceExtensions)
-        extensions.append(QByteArray(extension));
-    return extensions;
-}
-
 quint64 monotonicUsec()
 {
     using namespace std::chrono;
@@ -247,195 +230,37 @@ void closeRecvStateFds(VividDisplayRecvState* state)
     }
 }
 
-/*
- * Minimal DRM syncobj uAPI mirror. This follows waywallen-display's approach:
- * use the kernel ioctl ABI directly so the KDE consumer does not need libdrm
- * headers or a libdrm link dependency just to signal the release syncobj. Keep
- * these layouts in lockstep with <linux/drm.h>.
- */
-struct VividDrmSyncobjHandle {
-    quint32 handle;
-    quint32 flags;
-    qint32 fd;
-    quint32 pad;
-};
-
-struct VividDrmSyncobjDestroy {
-    quint32 handle;
-    quint32 pad;
-};
-
-struct VividDrmSyncobjArray {
-    quint64 handles;
-    quint32 countHandles;
-    quint32 pad;
-};
-
-#ifndef DRM_IOCTL_BASE
-#define DRM_IOCTL_BASE 'd'
-#endif
-
-#define VIVID_DRM_IOCTL_SYNCOBJ_DESTROY \
-    _IOWR(DRM_IOCTL_BASE, 0xC0, struct VividDrmSyncobjDestroy)
-#define VIVID_DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE \
-    _IOWR(DRM_IOCTL_BASE, 0xC2, struct VividDrmSyncobjHandle)
-#define VIVID_DRM_IOCTL_SYNCOBJ_SIGNAL \
-    _IOWR(DRM_IOCTL_BASE, 0xC5, struct VividDrmSyncobjArray)
-/* FD_TO_HANDLE flag: replace an existing handle's fence with the fence carried
- * by a sync_file fd instead of importing a syncobj fd. */
-#define VIVID_DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE (1u << 0)
-
-/*
- * Resolves the daemon's release syncobj fd into a local handle, runs `op` on
- * it and drops the handle again. The handle references the same kernel object
- * the daemon waits on, so whatever fence state `op` installs is what the
- * daemon observes.
- */
-template<typename Op>
-bool withReleaseSyncobjHandle(const QString& renderNode,
-                              int syncobjFd,
-                              const QString& context,
-                              const char* opName,
-                              Op&& op)
+bool finishRelease(int drmFd, int syncobjFd, int syncFileFd,
+                   const VividFrameInfo& frame, const QString& reason = {})
 {
-    if (renderNode.isEmpty() || syncobjFd < 0) {
-        qCWarning(lcWallpaperKde,
-                  "cannot %s release syncobj context=%s render-node=%s fd=%d",
-                  opName,
-                  qPrintable(context),
-                  qPrintable(renderNode.isEmpty() ? QStringLiteral("(missing)") : renderNode),
-                  syncobjFd);
-        return false;
-    }
-
-    const int drmFd = ::open(qPrintable(renderNode), O_RDWR | O_CLOEXEC);
-    if (drmFd < 0) {
-        qCWarning(lcWallpaperKde,
-                  "open(%s) for release syncobj %s failed context=%s: %s",
-                  qPrintable(renderNode),
-                  opName,
-                  qPrintable(context),
-                  strerror(errno));
-        return false;
-    }
-    VividDrmSyncobjHandle import {
-        .handle = 0,
-        .flags = 0,
-        .fd = syncobjFd,
-        .pad = 0,
-    };
-    errno = 0;
-    if (::ioctl(drmFd, VIVID_DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &import) != 0) {
-        const int error = errno;
-        qCWarning(lcWallpaperKde,
-                  "DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE(%s) failed context=%s: %s",
-                  qPrintable(renderNode),
-                  qPrintable(context),
-                  strerror(error));
-        ::close(drmFd);
-        return false;
-    }
-
-    errno = 0;
-    const bool opOk = op(drmFd, import.handle);
-    const int opError = errno;
-
-    VividDrmSyncobjDestroy destroy {
-        .handle = import.handle,
-        .pad = 0,
-    };
-    errno = 0;
-    if (::ioctl(drmFd, VIVID_DRM_IOCTL_SYNCOBJ_DESTROY, &destroy) != 0) {
-        const int destroyError = errno;
-        qCWarning(lcWallpaperKde,
-                  "drmSyncobjDestroy(release handle=%u) failed context=%s: %s",
-                  import.handle,
-                  qPrintable(context),
-                  strerror(destroyError));
-    }
-    ::close(drmFd);
-
-    if (!opOk) {
-        qCWarning(lcWallpaperKde,
-                  "release syncobj %s(%s handle=%u) failed context=%s: %s",
-                  opName,
-                  qPrintable(renderNode),
-                  import.handle,
-                  qPrintable(context),
-                  strerror(opError));
-        return false;
-    }
-    return true;
+    const int rc = vivid_drm_sync_release(drmFd, syncobjFd, syncFileFd);
+    if (rc < 0)
+        qCWarning(lcWallpaperKde, "frame release failed context=%s: %s",
+                  qPrintable(frame.description(reason)), strerror(-rc));
+    return rc == 0;
 }
 
-bool signalReleaseSyncobj(const QString& renderNode, int syncobjFd, const QString& context)
+bool signalReleaseSyncobj(int drmFd, int syncobjFd, const VividFrameInfo& frame,
+                          const QString& reason)
 {
-    return withReleaseSyncobjHandle(
-        renderNode, syncobjFd, context, "signal", [](int drmFd, quint32 handle) {
-            quint32 handles[1] = { handle };
-            VividDrmSyncobjArray signal {
-                .handles = reinterpret_cast<quintptr>(handles),
-                .countHandles = 1,
-                .pad = 0,
-            };
-            return ::ioctl(drmFd, VIVID_DRM_IOCTL_SYNCOBJ_SIGNAL, &signal) == 0;
-        });
-}
-
-/*
- * Makes the release syncobj complete when the fence inside `syncFileFd`
- * signals, i.e. when the consumer's GPU copy of the producer image is done.
- * Neither fd is consumed. This is the explicit-sync counterpart of the host
- * signal above and never waits on this thread.
- */
-bool attachReleaseSyncFile(const QString& renderNode,
-                           int syncobjFd,
-                           int syncFileFd,
-                           const QString& context)
-{
-    if (syncFileFd < 0) {
-        qCWarning(lcWallpaperKde,
-                  "cannot attach release fence context=%s: invalid sync_file fd",
-                  qPrintable(context));
-        return false;
-    }
-    return withReleaseSyncobjHandle(
-        renderNode, syncobjFd, context, "import-sync-file", [syncFileFd](int drmFd, quint32 handle) {
-            VividDrmSyncobjHandle attach {
-                .handle = handle,
-                .flags = VIVID_DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
-                .fd = syncFileFd,
-                .pad = 0,
-            };
-            return ::ioctl(drmFd, VIVID_DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &attach) == 0;
-        });
+    return finishRelease(drmFd, syncobjFd, -1, frame, reason);
 }
 
 struct VulkanReleaseSignalContext {
-    QString renderNode;
-    QString context;
+    int drmFd;
+    const VividFrameInfo& frame;
 };
-
-int signalReleaseSyncobjFromVulkanBlit(int releaseSyncobjFd, void* userData)
-{
-    auto* context = static_cast<VulkanReleaseSignalContext*>(userData);
-    if (!context) {
-        return -EINVAL;
-    }
-    const bool signaled =
-        signalReleaseSyncobj(context->renderNode, releaseSyncobjFd, context->context);
-    return signaled ? 0 : -EIO;
-}
 
 int attachReleaseSyncFileFromVulkanBlit(int releaseSyncobjFd, int syncFileFd, void* userData)
 {
-    auto* context = static_cast<VulkanReleaseSignalContext*>(userData);
-    if (!context) {
-        return -EINVAL;
-    }
-    const bool attached =
-        attachReleaseSyncFile(context->renderNode, releaseSyncobjFd, syncFileFd, context->context);
-    return attached ? 0 : -EIO;
+    const auto* context = static_cast<VulkanReleaseSignalContext*>(userData);
+    return finishRelease(context->drmFd, releaseSyncobjFd, syncFileFd, context->frame,
+                         QStringLiteral("qt-render-thread-shadow-copy-complete")) ? 0 : -EIO;
+}
+
+int signalReleaseSyncobjFromVulkanBlit(int releaseSyncobjFd, void* userData)
+{
+    return attachReleaseSyncFileFromVulkanBlit(releaseSyncobjFd, -1, userData);
 }
 
 const ww_vk_blit_release_ops_t kVulkanBlitReleaseOps {
@@ -593,8 +418,6 @@ const EglSyncApi& eglSyncApi()
     return api;
 }
 
-bool extensionListHasToken(const char* extensions, const char* token);
-
 /*
  * Inserts a fence behind everything queued on the current GL context and
  * exports it as a sync_file. Used after the EGL shadow blit so the producer's
@@ -602,26 +425,9 @@ bool extensionListHasToken(const char* extensions, const char* token);
  * EGL_ANDROID_native_fence_sync export is unavailable; callers then keep the
  * host-signaled release cadence.
  */
-int exportEglDrawFence(EGLDisplay display, const QString& context)
+int exportEglDrawFence(EGLDisplay display, const VividFrameInfo& frame)
 {
-    static bool unavailableLogged = false;
-    if (display == EGL_NO_DISPLAY || eglGetCurrentContext() == EGL_NO_CONTEXT)
-        return -1;
-
     const EglSyncApi& api = eglSyncApi();
-    const bool supported = api.createSync && api.destroySync && api.dupNativeFenceFd &&
-        extensionListHasToken(eglQueryString(display, EGL_EXTENSIONS),
-                              "EGL_ANDROID_native_fence_sync");
-    if (!supported) {
-        if (!unavailableLogged) {
-            unavailableLogged = true;
-            qCInfo(lcWallpaperKde,
-                   "EGL_ANDROID_native_fence_sync export unavailable; producer releases "
-                   "stay on the next-frame cadence");
-        }
-        return -1;
-    }
-
     /* Without an fd attribute the sync is created at the current point of the
      * command stream; the fd only materializes once that stream is flushed. */
     const EGLint attrs[] = {
@@ -634,7 +440,7 @@ int exportEglDrawFence(EGLDisplay display, const QString& context)
         qCWarning(lcWallpaperKde,
                   "eglCreateSyncKHR(draw fence) failed egl=0x%x context=%s",
                   static_cast<unsigned>(eglGetError()),
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return -1;
     }
     if (auto* gl = QOpenGLContext::currentContext())
@@ -646,20 +452,20 @@ int exportEglDrawFence(EGLDisplay display, const QString& context)
         qCWarning(lcWallpaperKde,
                   "eglDupNativeFenceFDANDROID(draw fence) failed egl=0x%x context=%s",
                   static_cast<unsigned>(dupError),
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return -1;
     }
     return fd;
 }
 
-bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const QString& context)
+bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const VividFrameInfo& frame)
 {
     if (syncFd < 0 || display == EGL_NO_DISPLAY) {
         qCWarning(lcWallpaperKde,
                   "invalid EGL acquire fence display=%p fd=%d context=%s",
                   static_cast<void*>(display),
                   syncFd,
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return false;
     }
 
@@ -678,7 +484,7 @@ bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const QString& conte
                   "display=%p current-display=%p context=%s",
                   static_cast<void*>(display),
                   static_cast<void*>(eglGetCurrentDisplay()),
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return false;
     }
 
@@ -686,7 +492,7 @@ bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const QString& conte
     if (!api.createSync || !api.waitSync || !api.destroySync) {
         qCWarning(lcWallpaperKde,
                   "EGL native-fence server-wait functions are unavailable context=%s",
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return false;
     }
 
@@ -702,7 +508,7 @@ bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const QString& conte
         qCWarning(lcWallpaperKde,
                   "eglCreateSyncKHR(acquire) failed egl=0x%x context=%s",
                   static_cast<unsigned>(error),
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return false;
     }
 
@@ -716,7 +522,7 @@ bool enqueueEglAcquireWait(EGLDisplay display, int& syncFd, const QString& conte
         qCWarning(lcWallpaperKde,
                   "eglWaitSyncKHR(acquire) failed egl=0x%x context=%s",
                   static_cast<unsigned>(waitError),
-                  qPrintable(context));
+                  qPrintable(frame.description()));
         return false;
     }
     return true;
@@ -739,12 +545,6 @@ bool extensionListHasToken(const char* extensions, const char* token)
     }
 
     return false;
-}
-
-bool eglDisplayHasExtension(EGLDisplay display, const char* extension)
-{
-    return display != EGL_NO_DISPLAY &&
-        extensionListHasToken(eglQueryString(display, EGL_EXTENSIONS), extension);
 }
 
 constexpr quint32 DrmFormatXrgb8888 = 0x34325258u; // 'XR24'
@@ -823,124 +623,6 @@ QString uuidBytesToHex(const quint8 uuid[16])
     return text;
 }
 
-QString dlErrorMessage()
-{
-    const char* error = ::dlerror();
-    return QString::fromLocal8Bit(error ? error : "unknown dynamic-loader error");
-}
-
-template<typename T>
-T resolveLibrarySymbol(void* library, const char* name)
-{
-    ::dlerror();
-    void* symbol = ::dlsym(library, name);
-    if (!symbol)
-        return nullptr;
-    return reinterpret_cast<T>(symbol);
-}
-
-struct VulkanProcTable {
-    ~VulkanProcTable()
-    {
-        if (library)
-            ::dlclose(library);
-    }
-
-    bool loadLoader(QString* diagnostics)
-    {
-        library = ::dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (!library)
-            library = ::dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-        if (!library) {
-            if (diagnostics) {
-                *diagnostics += QStringLiteral(" Vulkan UUID probe dlopen failed: %1;")
-                                    .arg(dlErrorMessage());
-            }
-            return false;
-        }
-
-        getInstanceProcAddr =
-            resolveLibrarySymbol<PFN_vkGetInstanceProcAddr>(library, "vkGetInstanceProcAddr");
-        if (!getInstanceProcAddr) {
-            if (diagnostics) {
-                *diagnostics += QStringLiteral(
-                    " Vulkan UUID probe missing vkGetInstanceProcAddr: %1;")
-                                    .arg(dlErrorMessage());
-            }
-            return false;
-        }
-
-        createInstance =
-            reinterpret_cast<PFN_vkCreateInstance>(
-                getInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
-        if (!createInstance)
-            createInstance = resolveLibrarySymbol<PFN_vkCreateInstance>(library, "vkCreateInstance");
-        if (!createInstance) {
-            if (diagnostics) {
-                *diagnostics += QStringLiteral(" Vulkan UUID probe missing vkCreateInstance: %1;")
-                                    .arg(dlErrorMessage());
-            }
-            return false;
-        }
-
-        return true;
-    }
-
-    bool loadInstanceFunctions(VkInstance instance, QString* diagnostics)
-    {
-        /*
-         * Some Qt/Plasma build configurations include Vulkan headers with
-         * VK_NO_PROTOTYPES, so this file must not rely on link-time function
-         * declarations. Resolve the tiny probe surface explicitly from the
-         * loader and keep the failure diagnostic in dmabufCaps instead of
-         * silently advertising an incomplete device identity.
-         */
-        destroyInstance =
-            reinterpret_cast<PFN_vkDestroyInstance>(
-                getInstanceProcAddr(instance, "vkDestroyInstance"));
-        enumeratePhysicalDevices =
-            reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
-                getInstanceProcAddr(instance, "vkEnumeratePhysicalDevices"));
-        getPhysicalDeviceProperties2 =
-            reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
-                getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
-
-        if (!destroyInstance)
-            destroyInstance =
-                resolveLibrarySymbol<PFN_vkDestroyInstance>(library, "vkDestroyInstance");
-        if (!enumeratePhysicalDevices) {
-            enumeratePhysicalDevices =
-                resolveLibrarySymbol<PFN_vkEnumeratePhysicalDevices>(
-                    library,
-                    "vkEnumeratePhysicalDevices");
-        }
-        if (!getPhysicalDeviceProperties2) {
-            getPhysicalDeviceProperties2 =
-                reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
-                    getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR"));
-        }
-
-        if (destroyInstance && enumeratePhysicalDevices && getPhysicalDeviceProperties2)
-            return true;
-
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(
-                " Vulkan UUID probe missing instance functions destroy=%1 enumerate=%2 props2=%3;")
-                                .arg(destroyInstance ? 1 : 0)
-                                .arg(enumeratePhysicalDevices ? 1 : 0)
-                                .arg(getPhysicalDeviceProperties2 ? 1 : 0);
-        }
-        return false;
-    }
-
-    void* library = nullptr;
-    PFN_vkGetInstanceProcAddr getInstanceProcAddr = nullptr;
-    PFN_vkCreateInstance createInstance = nullptr;
-    PFN_vkDestroyInstance destroyInstance = nullptr;
-    PFN_vkEnumeratePhysicalDevices enumeratePhysicalDevices = nullptr;
-    PFN_vkGetPhysicalDeviceProperties2 getPhysicalDeviceProperties2 = nullptr;
-};
-
 QString readSysfsText(const QString& path)
 {
     QFile file(path);
@@ -1006,108 +688,6 @@ void populateIdentityFromRenderNode(GpuIdentity& identity)
         identity.vendor = vendorFromIdText(readSysfsText(devicePath + QStringLiteral("/vendor")));
 }
 
-QString renderNodeForDrmIds(qint64 renderMajor, qint64 renderMinor)
-{
-    for (quint32 minorId = 128; minorId <= 192; minorId++) {
-        const QString path = QStringLiteral("/dev/dri/renderD%1").arg(minorId);
-        struct stat st {};
-        if (::stat(path.toLocal8Bit().constData(), &st) != 0 || !S_ISCHR(st.st_mode))
-            continue;
-        if (static_cast<qint64>(major(st.st_rdev)) == renderMajor &&
-            static_cast<qint64>(minor(st.st_rdev)) == renderMinor) {
-            return normalizedRenderNode(path);
-        }
-    }
-    return {};
-}
-
-void populateIdentityUuidFromVulkan(GpuIdentity& identity)
-{
-    if (identity.renderNode.isEmpty())
-        return;
-
-    VulkanProcTable vk;
-    if (!vk.loadLoader(&identity.diagnostics))
-        return;
-
-    const VkApplicationInfo appInfo {
-        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pNext = nullptr,
-        .pApplicationName = "Vivid KDE consumer GPU identity probe",
-        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
-        .pEngineName = "VividDisplayKde",
-        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
-        .apiVersion = VK_API_VERSION_1_1,
-    };
-    const VkInstanceCreateInfo createInfo {
-        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-        .pApplicationInfo = &appInfo,
-        .enabledLayerCount = 0,
-        .ppEnabledLayerNames = nullptr,
-        .enabledExtensionCount = 0,
-        .ppEnabledExtensionNames = nullptr,
-    };
-
-    VkInstance instance = VK_NULL_HANDLE;
-    VkResult result = vk.createInstance(&createInfo, nullptr, &instance);
-    if (result != VK_SUCCESS) {
-        identity.diagnostics += QStringLiteral(" vkCreateInstance UUID probe failed result=%1;")
-                                    .arg(static_cast<int>(result));
-        return;
-    }
-    if (!vk.loadInstanceFunctions(instance, &identity.diagnostics)) {
-        if (vk.destroyInstance)
-            vk.destroyInstance(instance, nullptr);
-        return;
-    }
-
-    uint32_t count = 0;
-    result = vk.enumeratePhysicalDevices(instance, &count, nullptr);
-    if (result != VK_SUCCESS || count == 0) {
-        vk.destroyInstance(instance, nullptr);
-        return;
-    }
-
-    QVector<VkPhysicalDevice> devices(static_cast<int>(count));
-    result = vk.enumeratePhysicalDevices(instance, &count, devices.data());
-    if (result != VK_SUCCESS) {
-        vk.destroyInstance(instance, nullptr);
-        return;
-    }
-
-    for (uint32_t i = 0; i < count; i++) {
-        VkPhysicalDeviceDrmPropertiesEXT drmProps {};
-        drmProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
-        VkPhysicalDeviceIDProperties idProps {};
-        idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
-        idProps.pNext = &drmProps;
-        VkPhysicalDeviceProperties2 props {};
-        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        props.pNext = &idProps;
-        vk.getPhysicalDeviceProperties2(devices[static_cast<int>(i)], &props);
-        if (!drmProps.hasRender)
-            continue;
-
-        const QString candidate =
-            renderNodeForDrmIds(drmProps.renderMajor, drmProps.renderMinor);
-        if (candidate != identity.renderNode)
-            continue;
-
-        identity.deviceUuid = uuidBytesToHex(idProps.deviceUUID);
-        identity.driverUuid = uuidBytesToHex(idProps.driverUUID);
-        break;
-    }
-
-    vk.destroyInstance(instance, nullptr);
-    if (identity.deviceUuid.isEmpty()) {
-        identity.diagnostics += QStringLiteral(
-            " Vulkan UUID probe found no physical device for render node %1;")
-                                    .arg(identity.renderNode);
-    }
-}
-
 GpuIdentity currentPlasmaGpuIdentity(EGLDisplay eglDisplay)
 {
     GpuIdentity identity;
@@ -1128,6 +708,26 @@ GpuIdentity currentPlasmaGpuIdentity(EGLDisplay eglDisplay)
         EGLAttrib deviceAttrib = 0;
         if (queryDisplayAttrib(eglDisplay, EGL_DEVICE_EXT, &deviceAttrib) && deviceAttrib != 0) {
             const auto device = reinterpret_cast<EGLDeviceEXT>(deviceAttrib);
+#ifdef EGL_EXT_device_persistent_id
+            // Query the device Qt actually uses. Creating a Vulkan instance
+            // just to look up an EGL identity loads unrelated drivers into
+            // Plasma. The producer can match DRM device numbers without UUIDs.
+            if (extensionListHasToken(queryDeviceString(device, EGL_EXTENSIONS),
+                                      "EGL_EXT_device_persistent_id")) {
+                const auto query = resolveEglProc<PFNEGLQUERYDEVICEBINARYEXTPROC>(
+                    "eglQueryDeviceBinaryEXT");
+                const auto uuid = [device, query](EGLint name) {
+                    quint8 bytes[16];
+                    EGLint size = 0;
+                    if (query && query(device, name, sizeof(bytes), bytes, &size) &&
+                        size == sizeof(bytes))
+                        return uuidBytesToHex(bytes);
+                    return QString {};
+                };
+                identity.deviceUuid = uuid(EGL_DEVICE_UUID_EXT);
+                identity.driverUuid = uuid(EGL_DRIVER_UUID_EXT);
+            }
+#endif
 #ifdef EGL_DRM_RENDER_NODE_FILE_EXT
             if (const char* renderNode = queryDeviceString(device, EGL_DRM_RENDER_NODE_FILE_EXT))
                 identity.renderNode = QString::fromLocal8Bit(renderNode).trimmed();
@@ -1149,7 +749,6 @@ GpuIdentity currentPlasmaGpuIdentity(EGLDisplay eglDisplay)
 
     identity.renderNode = normalizedRenderNode(identity.renderNode);
     populateIdentityFromRenderNode(identity);
-    populateIdentityUuidFromVulkan(identity);
 
     if (identity.vendor.isEmpty()) {
         identity.vendor = vendorFromGlString(
@@ -1163,101 +762,15 @@ GpuIdentity currentPlasmaGpuIdentity(EGLDisplay eglDisplay)
     return identity;
 }
 
-QString describeGpuIdentity(const GpuIdentity& identity)
-{
-    return QStringLiteral("render-node=%1 vendor=%2 pci=%3")
-        .arg(identity.renderNode.isEmpty() ? QStringLiteral("(unknown)") : identity.renderNode,
-             identity.vendor.isEmpty() ? QStringLiteral("(unknown)") : identity.vendor,
-             identity.pciAddress.isEmpty() ? QStringLiteral("(unknown)") : identity.pciAddress);
-}
-
-std::optional<quint32> probeGbmModifierPlaneCount(quint32 fourcc,
-                                                  quint64 modifier,
-                                                  const GpuIdentity& identity,
-                                                  QString* diagnostics)
-{
-#ifndef VIVID_KDE_HAVE_GBM
-    Q_UNUSED(fourcc)
-    Q_UNUSED(modifier)
-    Q_UNUSED(identity)
-    if (diagnostics)
-        *diagnostics += QStringLiteral(" GBM plane probe disabled: libgbm not available;");
-    return std::nullopt;
-#else
-    if (identity.renderNode.isEmpty()) {
-        if (diagnostics)
-            *diagnostics += QStringLiteral(" GBM plane probe skipped: render node unknown;");
-        return std::nullopt;
-    }
-
-    const QByteArray renderNode = identity.renderNode.toLocal8Bit();
-    const int fd = ::open(renderNode.constData(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" GBM plane probe open(%1) failed: %2;")
-                                .arg(identity.renderNode, formatErrno(errno));
-        }
-        return std::nullopt;
-    }
-
-    gbm_device* device = gbm_create_device(fd);
-    if (!device) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" GBM plane probe gbm_create_device(%1) failed;")
-                                .arg(identity.renderNode);
-        }
-        ::close(fd);
-        return std::nullopt;
-    }
-
-    const uint64_t modifiers[] = { static_cast<uint64_t>(modifier) };
-    gbm_bo* bo = gbm_bo_create_with_modifiers2(device,
-                                               64,
-                                               64,
-                                               fourcc,
-                                               modifiers,
-                                               1,
-                                               GBM_BO_USE_RENDERING);
-    if (!bo) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" GBM plane probe failed fourcc=0x%1 modifier=0x%2;")
-                                .arg(fourcc, 8, 16, QLatin1Char('0'))
-                                .arg(modifier, 16, 16, QLatin1Char('0'));
-        }
-        gbm_device_destroy(device);
-        ::close(fd);
-        return std::nullopt;
-    }
-
-    const int planes = gbm_bo_get_plane_count(bo);
-    gbm_bo_destroy(bo);
-    gbm_device_destroy(device);
-    ::close(fd);
-
-    if (planes <= 0) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" GBM plane probe returned invalid plane count "
-                                           "fourcc=0x%1 modifier=0x%2 planes=%3;")
-                                .arg(fourcc, 8, 16, QLatin1Char('0'))
-                                .arg(modifier, 16, 16, QLatin1Char('0'))
-                                .arg(planes);
-        }
-        return std::nullopt;
-    }
-
-    return static_cast<quint32>(planes);
-#endif
-}
-
 bool probeLinearFallbackImport(EGLDisplay eglDisplay,
                                quint32 fourcc,
-                               const GpuIdentity& identity,
+                               gbm_device* device,
                                QString* diagnostics)
 {
-#ifndef VIVID_KDE_HAVE_GBM
+#ifndef VIVID_HAVE_GBM
     Q_UNUSED(eglDisplay)
     Q_UNUSED(fourcc)
-    Q_UNUSED(identity)
+    Q_UNUSED(device)
     if (diagnostics)
         *diagnostics += QStringLiteral(" LINEAR fallback import probe disabled: libgbm not available;");
     return false;
@@ -1267,37 +780,14 @@ bool probeLinearFallbackImport(EGLDisplay eglDisplay,
             *diagnostics += QStringLiteral(" LINEAR fallback import probe skipped: EGL display unavailable;");
         return false;
     }
-    if (identity.renderNode.isEmpty()) {
-        if (diagnostics)
-            *diagnostics += QStringLiteral(" LINEAR fallback import probe skipped: render node unknown;");
+    if (!device)
         return false;
-    }
 
     const auto createImage = resolveEglProc<EglCreateImageKhr>("eglCreateImageKHR");
     const auto destroyImage = resolveEglProc<EglDestroyImageKhr>("eglDestroyImageKHR");
     if (!createImage || !destroyImage) {
         if (diagnostics)
             *diagnostics += QStringLiteral(" LINEAR fallback import probe skipped: EGL image import functions unavailable;");
-        return false;
-    }
-
-    const QByteArray renderNode = identity.renderNode.toLocal8Bit();
-    const int fd = ::open(renderNode.constData(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" LINEAR fallback import probe open(%1) failed: %2;")
-                                .arg(identity.renderNode, formatErrno(errno));
-        }
-        return false;
-    }
-
-    gbm_device* device = gbm_create_device(fd);
-    if (!device) {
-        if (diagnostics) {
-            *diagnostics += QStringLiteral(" LINEAR fallback import probe gbm_create_device(%1) failed;")
-                                .arg(identity.renderNode);
-        }
-        ::close(fd);
         return false;
     }
 
@@ -1314,8 +804,6 @@ bool probeLinearFallbackImport(EGLDisplay eglDisplay,
             *diagnostics += QStringLiteral(" LINEAR fallback import probe GBM allocation failed fourcc=0x%1;")
                                 .arg(fourcc, 8, 16, QLatin1Char('0'));
         }
-        gbm_device_destroy(device);
-        ::close(fd);
         return false;
     }
 
@@ -1327,8 +815,6 @@ bool probeLinearFallbackImport(EGLDisplay eglDisplay,
                                 .arg(formatErrno(errno));
         }
         gbm_bo_destroy(bo);
-        gbm_device_destroy(device);
-        ::close(fd);
         return false;
     }
 
@@ -1340,24 +826,14 @@ bool probeLinearFallbackImport(EGLDisplay eglDisplay,
      * tiny and implicit-modifier, matching the runtime import path used for
      * LINEAR/INVALID buffers.
      */
-    const EGLint attrs[] = {
-        EGL_WIDTH, 64,
-        EGL_HEIGHT, 64,
-        EGL_LINUX_DRM_FOURCC_EXT, static_cast<EGLint>(fourcc),
-        EGL_DMA_BUF_PLANE0_FD_EXT, boFd,
-        EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-        EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<EGLint>(gbm_bo_get_stride(bo)),
-        EGL_NONE,
-    };
-    EGLImageKHR image =
-        createImage(eglDisplay, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+    const VividDmaBufPlaneInfo plane { boFd, gbm_bo_get_stride(bo), 0 };
+    const VividEglDmaBuf buffer { fourcc, DrmFormatModLinear, 64, 64, 1, &plane };
+    EGLImageKHR image = vivid_egl_import_dmabuf(eglDisplay, createImage, &buffer);
     const EGLint eglError = image == EGL_NO_IMAGE_KHR ? eglGetError() : EGL_SUCCESS;
     if (image != EGL_NO_IMAGE_KHR)
         destroyImage(eglDisplay, image);
     ::close(boFd);
     gbm_bo_destroy(bo);
-    gbm_device_destroy(device);
-    ::close(fd);
 
     if (image == EGL_NO_IMAGE_KHR) {
         if (diagnostics) {
@@ -1382,7 +858,7 @@ void appendFourccOnce(QJsonArray& array, quint32 fourcc)
 }
 
 bool appendSmokeTestedLinearFallbackCaps(EGLDisplay eglDisplay,
-                                         const GpuIdentity& identity,
+                                         gbm_device* device,
                                          QJsonArray& fourccs,
                                          QJsonArray& modifiers,
                                          QJsonArray& implicitLinearFourccs,
@@ -1394,7 +870,7 @@ bool appendSmokeTestedLinearFallbackCaps(EGLDisplay eglDisplay,
     };
     bool appended = false;
     for (quint32 fourcc : fallbackFormats) {
-        if (!probeLinearFallbackImport(eglDisplay, fourcc, identity, diagnostics))
+        if (!probeLinearFallbackImport(eglDisplay, fourcc, device, diagnostics))
             continue;
         appendFourccOnce(fourccs, fourcc);
         appendFourccOnce(implicitLinearFourccs, fourcc);
@@ -1416,6 +892,11 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
     QJsonArray modifiers;
     QJsonArray implicitLinearFourccs;
     QString probeDiagnostics = identity.diagnostics;
+    const std::unique_ptr<gbm_device, decltype(&vivid_gbm_close)> gbm(
+        vivid_gbm_open(identity.renderNode.toLocal8Bit().constData()), vivid_gbm_close);
+    if (!gbm)
+        probeDiagnostics += QStringLiteral(" GBM plane queries unavailable on %1;")
+                                .arg(identity.renderNode);
 
     QString probeMode = QStringLiteral("unprobed");
     bool probeUnavailable = true;
@@ -1477,20 +958,16 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
                         const quint64 modifier =
                             static_cast<quint64>(queriedModifiers[modIndex]);
 
-                        /*
-                         * EGL tells us which modifiers Plasma's current GL
-                         * context can import, but the waywallen-style
-                         * negotiation tuple also needs plane_count. GBM is the
-                         * narrowest local probe here: allocate a tiny BO on the
-                         * same render node, ask the driver for its plane count,
-                         * then immediately destroy it. A failed probe falls
-                         * back to 1 so unknown multi-plane modifiers are never
-                         * selected accidentally by the strict tuple
-                         * intersection.
-                         */
-                        const quint32 planeCount =
-                            probeGbmModifierPlaneCount(fourcc, modifier, identity, &probeDiagnostics)
-                                .value_or(1);
+                        // EGL lists importable layouts. GBM supplies the corresponding
+                        // plane count, including any auxiliary compression planes.
+                        const int planes = vivid_gbm_rgba_plane_count(gbm.get(), fourcc, modifier);
+                        if (gbm && planes <= 0) {
+                            probeDiagnostics += QStringLiteral(
+                                " GBM plane query failed fourcc=0x%1 modifier=0x%2;")
+                                .arg(fourcc, 8, 16, QLatin1Char('0'))
+                                .arg(modifier, 16, 16, QLatin1Char('0'));
+                        }
+                        const quint32 planeCount = planes > 0 ? static_cast<quint32>(planes) : 1;
                         appendFourccOnce(fourccs, fourcc);
                         modifiers.append(dmabufModifierEntry(fourcc,
                                                              modifier,
@@ -1507,7 +984,7 @@ QJsonObject buildEglDmaBufCaps(EGLDisplay eglDisplay)
     if (fourccs.isEmpty()) {
         const bool fallbackAdded =
             appendSmokeTestedLinearFallbackCaps(eglDisplay,
-                                               identity,
+                                               gbm.get(),
                                                fourccs,
                                                modifiers,
                                                implicitLinearFourccs,
@@ -1561,51 +1038,8 @@ void appendVulkanModifierCap(uint32_t fourcc, uint64_t modifier, uint32_t planeC
     caps->modifiers.append(dmabufModifierEntry(fourcc, modifier, planeCount));
 }
 
-QJsonObject buildEmptyVulkanDmaBufCaps(const QString& diagnostics)
-{
-    return QJsonObject {
-        { QStringLiteral("version"), 3 },
-        { QStringLiteral("backend"), QString::fromLatin1(BackendKdeVulkan) },
-        { QStringLiteral("probe"), QStringLiteral("vulkan-unavailable") },
-        { QStringLiteral("relayModes"), shadowCopyRelayModes() },
-        { QStringLiteral("fourccs"), QJsonArray {} },
-        { QStringLiteral("modifiers"), QJsonArray {} },
-        { QStringLiteral("implicitLinearFourccs"), QJsonArray {} },
-        { QStringLiteral("memoryHints"), hostVisibleMemoryHints() },
-        { QStringLiteral("syncCaps"), syncCaps() },
-        { QStringLiteral("colorCaps"), colorCaps() },
-        { QStringLiteral("extentMax"), unlimitedExtentCaps() },
-        { QStringLiteral("textureTarget"), QString::fromLatin1(TextureTargetVulkanShadow) },
-        { QStringLiteral("diagnostics"), diagnostics },
-    };
-}
-
-QJsonObject buildUnsupportedDmaBufCaps(const QString& diagnostics)
-{
-    return QJsonObject {
-        { QStringLiteral("version"), 3 },
-        { QStringLiteral("backend"), QString::fromLatin1(BackendKdeUnsupported) },
-        { QStringLiteral("probe"), QStringLiteral("unsupported-scene-graph") },
-        { QStringLiteral("relayModes"), QJsonArray {} },
-        { QStringLiteral("fourccs"), QJsonArray {} },
-        { QStringLiteral("modifiers"), QJsonArray {} },
-        { QStringLiteral("implicitLinearFourccs"), QJsonArray {} },
-        { QStringLiteral("memoryHints"), QJsonArray {} },
-        { QStringLiteral("syncCaps"), syncCaps() },
-        { QStringLiteral("colorCaps"), colorCaps() },
-        { QStringLiteral("extentMax"), unlimitedExtentCaps() },
-        { QStringLiteral("textureTarget"), QStringLiteral("none") },
-        { QStringLiteral("diagnostics"), diagnostics },
-    };
-}
-
 QJsonObject buildVulkanDmaBufCaps(const ww_vk_backend_t* backend)
 {
-    if (!backend || !backend->loaded) {
-        return buildEmptyVulkanDmaBufCaps(
-            QStringLiteral("Qt scene graph selected Vulkan but Vivid could not bind the Qt Vulkan backend; refusing to advertise EGL caps for a Vulkan scene graph."));
-    }
-
     VulkanCapsAccumulator caps;
     QString diagnostics;
     /* Match Waywallen's KDE Vulkan consumer exactly. Imported producer
@@ -1644,7 +1078,9 @@ QJsonObject buildVulkanDmaBufCaps(const ww_vk_backend_t* backend)
     QString renderNode;
     const int drmRc = ww_vk_query_drm_render_node(backend, &renderMajor, &renderMinor);
     if (drmRc == 0) {
-        renderNode = renderNodeForDrmIds(renderMajor, renderMinor);
+        char node[64];
+        vivid_drm_render_node(renderMajor, renderMinor, node, sizeof(node));
+        renderNode = normalizedRenderNode(QString::fromLocal8Bit(node));
         if (renderNode.isEmpty()) {
             diagnostics += QStringLiteral(" Vulkan DRM identity %1:%2 did not map to a render node;")
                                .arg(renderMajor)
@@ -1686,43 +1122,6 @@ QJsonObject buildVulkanDmaBufCaps(const ww_vk_backend_t* backend)
     };
 }
 
-QString bindBuffersGpuMismatchReason(const QString& renderNode,
-                                     const QString& vendor,
-                                     const QString& pciAddress)
-{
-    const GpuIdentity producer {
-        normalizedRenderNode(renderNode),
-        normalizeGpuText(vendor),
-        normalizeGpuText(pciAddress),
-        {},
-        {},
-        {},
-    };
-    const GpuIdentity plasma = currentPlasmaGpuIdentity(eglGetCurrentDisplay());
-
-    if (!producer.renderNode.isEmpty() && !plasma.renderNode.isEmpty() &&
-        producer.renderNode != plasma.renderNode) {
-        return QStringLiteral("producer %1; Plasma %2")
-            .arg(describeGpuIdentity(producer), describeGpuIdentity(plasma));
-    }
-    if (!producer.pciAddress.isEmpty() && !plasma.pciAddress.isEmpty() &&
-        producer.pciAddress != plasma.pciAddress) {
-        return QStringLiteral("producer %1; Plasma %2")
-            .arg(describeGpuIdentity(producer), describeGpuIdentity(plasma));
-    }
-    if (!producer.vendor.isEmpty() && !plasma.vendor.isEmpty() &&
-        producer.vendor != plasma.vendor) {
-        return QStringLiteral("producer %1; Plasma %2")
-            .arg(describeGpuIdentity(producer), describeGpuIdentity(plasma));
-    }
-
-    if ((!producer.renderNode.isEmpty() || !producer.vendor.isEmpty() || !producer.pciAddress.isEmpty()) &&
-        plasma.renderNode.isEmpty() && plasma.vendor.isEmpty() && plasma.pciAddress.isEmpty()) {
-        return {};
-    }
-
-    return {};
-}
 } // namespace
 
 VividDisplay::VividDisplay(QQuickItem* parent): QQuickItem(parent)
@@ -1749,37 +1148,20 @@ VividDisplay::VividDisplay(QQuickItem* parent): QQuickItem(parent)
 
 VividDisplay::~VividDisplay()
 {
+    releaseResources();
+}
+
+void VividDisplay::releaseResources()
+{
+    // Plasma can detach an item long before it deletes it. At this point Qt
+    // still provides the original window. Retire the source pools and shadow
+    // after Qt has synchronized the removal of the node that samples them.
     closeTransport(false);
-
-    FinalGpuCleanup* cleanup = takeFinalGpuCleanup();
-    if (!cleanup)
-        return;
-
-    const bool onRenderThread = QThread::currentThread() != thread();
-    if (onRenderThread || QOpenGLContext::currentContext()) {
-        if (destroyFinalGpuCleanup(cleanup))
-            delete cleanup;
-        return;
+    m_activeBackend = BackendNone;
+    if (auto cleanup = takeFinalGpuCleanup()) {
+        window()->scheduleRenderJob(cleanup.release(), QQuickWindow::AfterSynchronizingStage);
+        window()->update();
     }
-
-    QQuickWindow* quickWindow = window();
-    if (quickWindow && quickWindow->isSceneGraphInitialized() && quickWindow->isExposed()) {
-        quickWindow->scheduleRenderJob(
-            new FunctionRenderJob([cleanup]() {
-                if (VividDisplay::destroyFinalGpuCleanup(cleanup))
-                    delete cleanup;
-            }),
-            QQuickWindow::NoStage);
-        quickWindow->update();
-        return;
-    }
-
-    /* Match Waywallen's failure policy: without a live render context there
-     * is no safe thread on which to delete GL/Vulkan objects.  Keep the
-     * cleanup payload allocated so the driver handles remain explicitly
-     * accounted for until process exit instead of silently discarding them. */
-    qCCritical(lcWallpaperKde,
-               "no render context for final Vivid GPU cleanup; resources are retained until process exit");
 }
 
 void VividDisplay::componentComplete()
@@ -1791,7 +1173,6 @@ void VividDisplay::componentComplete()
             &VividDisplay::onWindowChanged,
             Qt::UniqueConnection);
     refreshSocketWatcher();
-    refreshOutputSnapshot();
     onWindowChanged(window());
 }
 
@@ -2020,11 +1401,13 @@ void VividDisplay::requestReconnect()
     scheduleReconnect(100);
 }
 
-void VividDisplay::onWindowChanged(QQuickWindow*)
+void VividDisplay::onWindowChanged(QQuickWindow* currentWindow)
 {
     installOrRemoveEventFilter();
-    refreshOutputSnapshot();
     armSceneGraphReadyConnection();
+    if (!currentWindow)
+        return;
+    refreshOutputSnapshot();
     scheduleReconnect(0);
 }
 
@@ -2069,14 +1452,8 @@ VividDisplay::OutputGeometry VividDisplay::resolveOutputGeometry() const
     geometry.displayKey = m_instanceId.trimmed();
     geometry.displayName = m_displayName;
 
-    /*
-     * Registration must never synchronously enter KScreen's nested event loop:
-     * this function runs while the first Plasma wallpaper window and its scene
-     * graph are still settling. Use QScreen as an immediately available,
-     * Waywallen-compatible fallback. refreshOutputSnapshot() obtains the exact
-     * fractional KScreen scale asynchronously and caches it for this or the
-     * next connection.
-     */
+    // QScreen provides the fallback when KScreen is unavailable or has no
+    // matching output for this window.
     const QList<QScreen*> screens = QGuiApplication::screens();
     QScreen* currentScreen = window() ? window()->screen() : nullptr;
     if (!currentScreen && !m_screenName.isEmpty()) {
@@ -2186,36 +1563,43 @@ void VividDisplay::refreshOutputSnapshot()
             this,
             [this, operation](KScreen::ConfigOperation*) {
                 m_outputSnapshotRefreshPending = false;
+                operation->deleteLater();
                 if (operation->hasError() || !operation->config()) {
                     qCDebug(lcWallpaperKde,
                             "asynchronous KScreen snapshot unavailable: %s",
                             qPrintable(operation->errorString()));
-                    operation->deleteLater();
-                    return;
+                } else {
+                    QVector<OutputSnapshot> snapshots;
+                    const KScreen::ConfigPtr config = operation->config();
+                    const QList<KScreen::OutputPtr> enabledOutputs =
+                        sortedEnabledOutputs(config);
+                    snapshots.reserve(enabledOutputs.size());
+                    for (const KScreen::OutputPtr& output : enabledOutputs) {
+                        OutputSnapshot snapshot;
+                        snapshot.name = output->name().trimmed();
+                        snapshot.displayKey =
+                            displayKeyFromKScreenOutput(output, m_instanceId);
+                        snapshot.vendor = output->vendor().trimmed();
+                        snapshot.model = output->model().trimmed();
+                        snapshot.position = output->pos();
+                        snapshot.logicalSize = config->logicalSizeForOutputInt(*output);
+                        snapshot.scale = std::max<qreal>(1.0, output->scale());
+                        snapshots.append(std::move(snapshot));
+                    }
+                    m_outputSnapshots = std::move(snapshots);
+                    qCDebug(lcWallpaperKde,
+                            "cached asynchronous KScreen snapshot outputs=%lld",
+                            static_cast<long long>(m_outputSnapshots.size()));
                 }
 
-                QVector<OutputSnapshot> snapshots;
-                const KScreen::ConfigPtr config = operation->config();
-                const QList<KScreen::OutputPtr> enabledOutputs =
-                    sortedEnabledOutputs(config);
-                snapshots.reserve(enabledOutputs.size());
-                for (const KScreen::OutputPtr& output : enabledOutputs) {
-                    OutputSnapshot snapshot;
-                    snapshot.name = output->name().trimmed();
-                    snapshot.displayKey =
-                        displayKeyFromKScreenOutput(output, m_instanceId);
-                    snapshot.vendor = output->vendor().trimmed();
-                    snapshot.model = output->model().trimmed();
-                    snapshot.position = output->pos();
-                    snapshot.logicalSize = config->logicalSizeForOutputInt(*output);
-                    snapshot.scale = std::max<qreal>(1.0, output->scale());
-                    snapshots.append(std::move(snapshot));
+                // QML can change several geometry properties together. Use
+                // the final values and the refreshed monitor identity once.
+                if (m_fd < 0) {
+                    if (!m_reconnectTimer.isActive())
+                        scheduleReconnect(0);
+                } else if (!m_connecting) {
+                    sendOutputGeometry(Proto::VIVID_DISPLAY_REQ_UPDATE_OUTPUT);
                 }
-                m_outputSnapshots = std::move(snapshots);
-                qCDebug(lcWallpaperKde,
-                        "cached asynchronous KScreen snapshot outputs=%lld",
-                        static_cast<long long>(m_outputSnapshots.size()));
-                operation->deleteLater();
             });
 }
 
@@ -2248,86 +1632,57 @@ bool VividDisplay::sceneGraphReadyForProtocol() const
 void VividDisplay::armSceneGraphReadyConnection()
 {
     QQuickWindow* currentWindow = window();
-    if (!currentWindow)
+    if (m_sceneGraphWindow == currentWindow)
         return;
 
-    const bool firstArmForWindow = m_sceneGraphWindow != currentWindow;
-    if (m_sceneGraphWindow && m_sceneGraphWindow != currentWindow) {
-        disconnect(m_sceneGraphWindow,
-                   &QQuickWindow::sceneGraphInitialized,
-                   this,
-                   &VividDisplay::onSceneGraphInitialized);
-        disconnect(m_sceneGraphWindow,
-                   &QQuickWindow::sceneGraphInvalidated,
-                   this,
-                   &VividDisplay::onSceneGraphInvalidated);
-    }
+    if (m_sceneGraphWindow)
+        disconnect(m_sceneGraphWindow, nullptr, this, nullptr);
     m_sceneGraphWindow = currentWindow;
+    if (!currentWindow)
+        return;
 
     connect(currentWindow,
             &QQuickWindow::sceneGraphInitialized,
             this,
-            &VividDisplay::onSceneGraphInitialized,
-            Qt::UniqueConnection);
+            &VividDisplay::onSceneGraphInitialized);
     connect(currentWindow,
             &QQuickWindow::sceneGraphInvalidated,
             this,
             &VividDisplay::onSceneGraphInvalidated,
-            static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::UniqueConnection));
+            Qt::DirectConnection);
+    // The render thread consumes the latest pending EGL frame while the GUI
+    // thread is blocked. The connection ends with the item, including when
+    // Plasma removes the wallpaper before its next scene graph update.
+    connect(currentWindow,
+            &QQuickWindow::beforeSynchronizing,
+            this,
+            &VividDisplay::renderThreadBlitEgl,
+            Qt::DirectConnection);
     if (currentWindow->isSceneGraphInitialized())
         return;
 
-    /* setGraphicsConfiguration() is a pre-initialization operation. Apply it
-     * exactly once per QQuickWindow, matching Waywallen, rather than once per
-     * initial QML property binding/reconnect request. */
-    if (!firstArmForWindow)
-        return;
-
     auto config = currentWindow->graphicsConfiguration();
-    const QList<QByteArray> extensions = vulkanDeviceExtensionNames();
+    auto extensions = config.deviceExtensions();
+    for (const char* name : VulkanDeviceExtensions) {
+        if (!extensions.contains(name))
+            extensions.append(name);
+    }
     config.setDeviceExtensions(extensions);
     currentWindow->setGraphicsConfiguration(config);
 }
 
 void VividDisplay::releaseSceneGraphResources()
 {
-    /*
-     * sceneGraphInvalidated is emitted on Qt Quick's render thread while the
-     * GUI thread is blocked. Imported images, semaphores, and the shadow
-     * blitter all belong to the scene graph's VkDevice/GL context, so they
-     * must be destroyed before Qt tears that device/context down. Keeping
-     * m_vkBackendReady across this boundary leaves later producer reconnects
-     * using stale Qt Vulkan handles, which presents as audio with a black
-     * wallpaper until plasmashell is restarted.
-    */
+    // Qt emits sceneGraphInvalidated on the render thread, with the GUI
+    // thread blocked. Drain the same objects as on item removal, here while
+    // their VkDevice or GL context is still current.
     discardPendingEglFrame(0);
     signalPendingEglRelease(QStringLiteral("scene-graph-invalidated"));
     signalPendingVulkanFrame(QStringLiteral("scene-graph-invalidated"));
-    clearGenerations(false);
-    if (m_vkBlitterReady && ww_vk_blitter_drain(&m_vkBlitter, 0) != 0) {
-        /* In-flight copies may still reference an imported generation.  The
-         * blitter shutdown waits for the device before the pending generation
-         * queue is drained. */
-        ww_vk_blitter_shutdown(&m_vkBlitter);
-        m_vkBlitterReady = false;
-    }
-    int drainResult = 0;
-    do {
-        drainResult = drainPendingGenerationResources();
-    } while (drainResult > 0);
-    if (drainResult < 0) {
-        qCCritical(lcWallpaperKde,
-                   "scene graph invalidated before pending generation resources could be drained");
-        return;
-    }
-    destroyEglShadowResources();
-    if (m_eglShadowTexture != 0 || m_eglShadowReadFramebuffer != 0 ||
-        m_eglShadowFramebuffer != 0) {
-        qCCritical(lcWallpaperKde,
-                   "scene graph invalidated without a context capable of deleting EGL shadow resources");
-        return;
-    }
-    shutdownVulkanBackend();
+    retireAllGenerations(QStringLiteral("scene-graph-invalidated"));
+    m_generations.clear();
+    if (auto cleanup = takeFinalGpuCleanup())
+        cleanup->run();
     m_activeBackend = BackendNone;
     {
         QMutexLocker lock(&m_pendingVulkanMutex);
@@ -2484,6 +1839,11 @@ bool VividDisplay::bindVulkanBackend()
                                       false);
     if (rc != 0) {
         qCWarning(lcWallpaperKde, "Vulkan backend bind failed: ww_vk_backend_load rc=%d", rc);
+        if (rc == -ENOSYS) {
+            setLastError(tr("Plasma started Vulkan without the extensions Vivid needs. "
+                            "Keep Vivid selected and restart Plasma. "
+                            "If the problem persists, use OpenGL for Plasma."));
+        }
         return false;
     }
 
@@ -2596,6 +1956,11 @@ void VividDisplay::onReconnectTimer()
 
 void VividDisplay::tryConnect()
 {
+    // REGISTER_OUTPUT persists wallpaper selections by display key. Racing
+    // KScreen here can alternate between a Plasma instance UUID and a monitor
+    // hash for the same screen across wallpaper changes.
+    if (m_outputSnapshotRefreshPending)
+        return;
     if (!sceneGraphReadyForProtocol()) {
         armSceneGraphReadyConnection();
         return;
@@ -2653,7 +2018,17 @@ void VividDisplay::finishConnect()
         return;
     }
 
+    setLastError(QString());
     configureSceneGraphForProtocol();
+    // The Qt device may already exist when the user selects this wallpaper.
+    // A reconnect cannot enable missing Vulkan extensions on that device.
+    if (m_activeBackend == BackendNone) {
+        closeTransport(false);
+        if (m_lastError.isEmpty())
+            setLastError(tr("Vivid requires an OpenGL or Vulkan renderer with DMA-BUF support."));
+        setConnState(GraphicsUnavailable);
+        return;
+    }
     m_connecting = false;
     if (m_writeNotifier)
         m_writeNotifier->setEnabled(false);
@@ -2662,10 +2037,9 @@ void VividDisplay::finishConnect()
     connect(m_readNotifier, &QSocketNotifier::activated, this, &VividDisplay::onSocketReadable);
 
     setConnState(Handshaking);
-    setLastError(QString());
     sendHello();
     sendConsumerCaps();
-    sendRegisterOutput();
+    sendOutputGeometry(Proto::VIVID_DISPLAY_REQ_REGISTER_OUTPUT);
     sendWindowState();
     flushOutbox();
     qCInfo(lcWallpaperKde, "connected to %s", qPrintable(effectiveSocketPath()));
@@ -2682,6 +2056,11 @@ void VividDisplay::closeTransport(bool keepLastFrame)
     m_writeNotifier = nullptr;
 
     if (m_fd >= 0) {
+        if (!m_generations.isEmpty()) {
+            const int rc = vivid_drm_sync_drain(m_fd, &m_recvState, m_generations.constLast().drmFd);
+            if (rc < 0)
+                qCWarning(lcWallpaperKde, "failed to release queued frames: %s", strerror(-rc));
+        }
         ::close(m_fd);
         m_fd = -1;
     }
@@ -2807,16 +2186,9 @@ void VividDisplay::sendHello()
 
 void VividDisplay::sendConsumerCaps()
 {
-    QJsonObject dmabufCaps;
-    if (m_activeBackend == BackendVulkan) {
-        dmabufCaps = buildVulkanDmaBufCaps(m_vkBackendReady ? &m_vkBackend : nullptr);
-    } else if (m_activeBackend == BackendEgl) {
-        const EGLDisplay eglDisplay = qtWindowEglDisplay(window());
-        dmabufCaps = buildEglDmaBufCaps(eglDisplay);
-    } else {
-        dmabufCaps = buildUnsupportedDmaBufCaps(
-            QStringLiteral("Qt scene graph did not expose a supported OpenGL or Vulkan backend"));
-    }
+    const QJsonObject dmabufCaps = m_activeBackend == BackendVulkan
+        ? buildVulkanDmaBufCaps(&m_vkBackend)
+        : buildEglDmaBufCaps(qtWindowEglDisplay(window()));
     qCInfo(lcWallpaperKde,
            "sending consumer caps backend=%s probe=%s render-node=%s fourccs=%lld modifiers=%lld implicit-linear=%lld relay-modes=%lld memory-hints=%lld",
            qPrintable(dmabufCaps.value(QStringLiteral("backend")).toString(QStringLiteral("(unknown)"))),
@@ -2871,7 +2243,7 @@ bool VividDisplay::sendMediaState(const QJsonObject& payload)
     return true;
 }
 
-bool VividDisplay::sendAudioSamples(const QVector<double>& samples, quint64 timeUsec)
+bool VividDisplay::sendAudioSamples(std::span<const float> samples, quint64 timeUsec)
 {
     if (m_fd < 0 || m_connState != Connected)
         return false;
@@ -2879,23 +2251,17 @@ bool VividDisplay::sendAudioSamples(const QVector<double>& samples, quint64 time
     constexpr int sampleCount = static_cast<int>(
         Proto::VIVID_DISPLAY_AUDIO_SAMPLES_BIN_MAX_COUNT
     );
-    if (samples.size() != static_cast<qsizetype>(sampleCount))
+    if (samples.size() != sampleCount)
         return false;
 
     QByteArray body;
     body.resize(12 + sampleCount * static_cast<int>(sizeof(float)));
-    std::vector<float> encoded(static_cast<size_t>(sampleCount));
-    for (int i = 0; i < sampleCount; i++) {
-        const double value = samples.at(i);
-        encoded[static_cast<size_t>(i)] =
-            std::isfinite(value) && value > 0.0 ? static_cast<float>(value) : 0.0f;
-    }
     const int written = vivid_display_audio_samples_bin_body_write(
         reinterpret_cast<uint8_t*>(body.data()),
         static_cast<size_t>(body.size()),
         static_cast<uint32_t>(sampleCount),
         timeUsec,
-        encoded.data());
+        samples.data());
     if (written < 0)
         return false;
     body.resize(written);
@@ -2904,9 +2270,16 @@ bool VividDisplay::sendAudioSamples(const QVector<double>& samples, quint64 time
     return true;
 }
 
-void VividDisplay::sendRegisterOutput()
+void VividDisplay::sendOutputGeometry(quint16 opcode)
 {
-    m_outputGeometry = resolveOutputGeometry();
+    const bool registering = opcode == Proto::VIVID_DISPLAY_REQ_REGISTER_OUTPUT;
+    auto geometry = resolveOutputGeometry();
+    if (!registering && (geometry.displayKey != m_outputGeometry.displayKey ||
+                         geometry.consumerOutputId != m_outputGeometry.consumerOutputId)) {
+        requestReconnect();
+        return;
+    }
+    m_outputGeometry = std::move(geometry);
     if (m_consumerOutputId != m_outputGeometry.consumerOutputId) {
         m_consumerOutputId = m_outputGeometry.consumerOutputId;
         emit consumerOutputIdChanged();
@@ -2916,24 +2289,30 @@ void VividDisplay::sendRegisterOutput()
         emit monitorIndexChanged();
     }
 
-    queueJsonFrame(Proto::VIVID_DISPLAY_REQ_REGISTER_OUTPUT,
-                   QJsonObject {
-                       { Proto::REGISTER_OUTPUT::consumerOutputId, static_cast<int>(m_outputGeometry.consumerOutputId) },
-                       { Proto::REGISTER_OUTPUT::monitorIndex, static_cast<int>(m_outputGeometry.monitorIndex) },
-                       { Proto::REGISTER_OUTPUT::x, m_displayX },
-                       { Proto::REGISTER_OUTPUT::y, m_displayY },
-                       { Proto::REGISTER_OUTPUT::width, m_logicalWidth },
-                       { Proto::REGISTER_OUTPUT::height, m_logicalHeight },
-                       { Proto::REGISTER_OUTPUT::physicalWidth, m_outputGeometry.physicalWidth },
-                       { Proto::REGISTER_OUTPUT::physicalHeight, m_outputGeometry.physicalHeight },
-                       { Proto::REGISTER_OUTPUT::scale, m_outputGeometry.scale },
-                       { Proto::REGISTER_OUTPUT::transform, QStringLiteral("normal") },
-                       { Proto::REGISTER_OUTPUT::refreshRateMhz, static_cast<int>(m_refreshRateMhz) },
-                       { Proto::REGISTER_OUTPUT::desktop, QStringLiteral("kde-plasma-wallpaper") },
-                       { QStringLiteral("instanceId"), m_instanceId },
-                       { Proto::REGISTER_OUTPUT::displayKey, m_outputGeometry.displayKey },
-                       { Proto::REGISTER_OUTPUT::displayName, m_outputGeometry.displayName },
-                   });
+    QJsonObject payload {
+        { Proto::REGISTER_OUTPUT::consumerOutputId, static_cast<int>(m_outputGeometry.consumerOutputId) },
+        { Proto::REGISTER_OUTPUT::monitorIndex, static_cast<int>(m_outputGeometry.monitorIndex) },
+        { Proto::REGISTER_OUTPUT::x, m_displayX },
+        { Proto::REGISTER_OUTPUT::y, m_displayY },
+        { Proto::REGISTER_OUTPUT::width, m_logicalWidth },
+        { Proto::REGISTER_OUTPUT::height, m_logicalHeight },
+        { Proto::REGISTER_OUTPUT::physicalWidth, m_outputGeometry.physicalWidth },
+        { Proto::REGISTER_OUTPUT::physicalHeight, m_outputGeometry.physicalHeight },
+        { Proto::REGISTER_OUTPUT::scale, m_outputGeometry.scale },
+        { Proto::REGISTER_OUTPUT::transform, QStringLiteral("normal") },
+        { Proto::REGISTER_OUTPUT::refreshRateMhz, static_cast<int>(m_refreshRateMhz) },
+        { Proto::REGISTER_OUTPUT::desktop, QStringLiteral("kde-plasma-wallpaper") },
+        { Proto::REGISTER_OUTPUT::displayName, m_outputGeometry.displayName },
+    };
+    if (registering) {
+        payload.insert(QStringLiteral("instanceId"), m_instanceId);
+        payload.insert(Proto::REGISTER_OUTPUT::displayKey, m_outputGeometry.displayKey);
+    } else {
+        // The producer may have matched an older wallpaper by instance ID.
+        // A geometry update must preserve that choice of display key.
+        payload.insert(Proto::UPDATE_OUTPUT::outputId, static_cast<int>(m_outputId));
+    }
+    queueJsonFrame(opcode, payload);
 }
 
 void VividDisplay::sendWindowState()
@@ -2983,8 +2362,11 @@ void VividDisplay::onSocketReadable()
         return;
 
     if (result == Proto::VIVID_DISPLAY_CODEC_FRAME_DONE) {
-        QByteArray body(reinterpret_cast<const char*>(m_recvState.body),
-                        static_cast<qsizetype>(m_recvState.body_len));
+        // Dispatch consumes the bytes synchronously, before the receive
+        // state is cleared for the next frame.
+        const auto body = QByteArray::fromRawData(
+            reinterpret_cast<const char*>(m_recvState.body),
+            static_cast<qsizetype>(m_recvState.body_len));
         handleIncomingFrame(m_recvState.opcode, body, &m_recvState);
         vivid_display_recv_state_clear(&m_recvState);
         return;
@@ -3109,9 +2491,7 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
     generation.fourcc = jsonUInt32(object.value(QStringLiteral("fourcc")));
     generation.modifier = jsonUInt64(object.value(QStringLiteral("modifier")), DrmFormatModInvalid);
     generation.planesPerBuffer = jsonUInt32(object.value(QStringLiteral("planesPerBuffer")));
-    generation.renderNode = jsonStringMember(object, Proto::BIND_BUFFERS::producerRenderNode);
-    generation.vendor = jsonStringMember(object, QStringLiteral("producerVendor"));
-    generation.pciAddress = jsonStringMember(object, QStringLiteral("producerPciAddress"));
+    const QString renderNode = jsonStringMember(object, Proto::BIND_BUFFERS::producerRenderNode);
     generation.negotiatedPath = jsonStringMember(object, QStringLiteral("negotiatedPath"));
     generation.memorySource = jsonStringMember(object, QStringLiteral("memorySource"));
     generation.memoryHint = jsonStringMember(object, QStringLiteral("memoryHint"));
@@ -3160,13 +2540,35 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
      * may be delayed or lost during rapid video-to-video reconfiguration. */
     retireGenerationsForOutput(generation.outputId, QStringLiteral("bind-replaced"));
 
+    generation.buffers.reserve(buffers.size());
     for (const QJsonValue& bufferValue : buffers) {
         const QJsonObject bufferObject = bufferValue.toObject();
-        Buffer buffer;
+        Buffer& buffer = generation.buffers.emplaceBack();
         buffer.index = jsonUInt32(bufferObject.value(QStringLiteral("index")));
         buffer.size = jsonUInt64(bufferObject.value(QStringLiteral("size")));
 
         const QJsonArray planes = bufferObject.value(QStringLiteral("planes")).toArray();
+        if (planes.isEmpty() || planes.size() > Proto::VIVID_DISPLAY_DMABUF_MAX_PLANES) {
+            closeGenerationFds(generation);
+            const QString message = QStringLiteral("BIND_BUFFERS has an invalid plane count");
+            setLastError(message);
+            sendBindFailed(generation, 1, message);
+            return;
+        }
+        const quint32 bufferPlanes = static_cast<quint32>(planes.size());
+        if (generation.planesPerBuffer == 0) {
+            generation.planesPerBuffer = bufferPlanes;
+        } else if (generation.planesPerBuffer != bufferPlanes) {
+            closeGenerationFds(generation);
+            const QString message =
+                QStringLiteral("BIND_BUFFERS planes_per_buffer mismatch expected=%1 actual=%2")
+                    .arg(generation.planesPerBuffer)
+                    .arg(bufferPlanes);
+            setLastError(message);
+            sendBindFailed(generation, 1, message);
+            return;
+        }
+        buffer.planes.reserve(planes.size());
         for (const QJsonValue& planeValue : planes) {
             const QJsonObject planeObject = planeValue.toObject();
             const quint32 fdIndex = jsonUInt32(planeObject.value(QStringLiteral("fdIndex")));
@@ -3180,34 +2582,22 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
                 return;
             }
 
-            Plane plane;
+            VividDmaBufPlaneInfo plane;
             plane.fd = fd;
             plane.stride = jsonUInt32(planeObject.value(QStringLiteral("stride")));
             plane.offset = jsonUInt32(planeObject.value(QStringLiteral("offset")));
             buffer.planes.push_back(plane);
         }
+    }
 
-        if (buffer.planes.isEmpty()) {
-            closeGenerationFds(generation);
-            const QString message = QStringLiteral("BIND_BUFFERS buffer has no planes");
-            setLastError(message);
-            sendBindFailed(generation, 1, message);
-            return;
-        }
-        const quint32 bufferPlanes = static_cast<quint32>(buffer.planes.size());
-        if (generation.planesPerBuffer == 0) {
-            generation.planesPerBuffer = bufferPlanes;
-        } else if (generation.planesPerBuffer != bufferPlanes) {
-            closeGenerationFds(generation);
-            const QString message =
-                QStringLiteral("BIND_BUFFERS planes_per_buffer mismatch expected=%1 actual=%2")
-                    .arg(generation.planesPerBuffer)
-                    .arg(bufferPlanes);
-            setLastError(message);
-            sendBindFailed(generation, 1, message);
-            return;
-        }
-        generation.buffers.push_back(buffer);
+    generation.drmFd = vivid_drm_sync_open(qPrintable(renderNode));
+    if (generation.drmFd < 0) {
+        const QString message = QStringLiteral("Cannot open %1 for frame releases: %2")
+                                    .arg(renderNode, formatErrno(-generation.drmFd));
+        closeGenerationFds(generation);
+        setLastError(message);
+        sendBindFailed(generation, 2, message);
+        return;
     }
 
     /*
@@ -3249,15 +2639,7 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
          * protocol plane fd immediately.  The Qt render thread later creates
          * only the GL texture siblings and performs the shadow copy.
          */
-        const EGLDisplay eglDisplay = qtWindowEglDisplay(window());
-        bool imported = eglDisplay != EGL_NO_DISPLAY;
-        for (Buffer& buffer : generation.buffers) {
-            if (!imported || !importEglImage(generation, buffer, eglDisplay)) {
-                imported = false;
-                break;
-            }
-        }
-        if (!imported) {
+        if (!importEglPool(generation)) {
             const QString message = m_lastError.isEmpty()
                 ? QStringLiteral("EGL DMA-BUF pool import failed during BIND_BUFFERS")
                 : m_lastError;
@@ -3296,9 +2678,9 @@ void VividDisplay::handleBindBuffers(const QByteArray& body, VividDisplayRecvSta
            qPrintable(generation.memoryHint.isEmpty()
                           ? QStringLiteral("(unknown)")
                           : generation.memoryHint),
-           qPrintable(generation.renderNode.isEmpty()
+           qPrintable(renderNode.isEmpty()
                           ? QStringLiteral("(unknown)")
-                          : generation.renderNode),
+                          : renderNode),
            generation.producerDrmRenderMajor,
            generation.producerDrmRenderMinor,
            qPrintable(generation.consumerRenderNode.isEmpty()
@@ -3391,31 +2773,24 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
         return;
     }
 
-    uint32_t outputIdRaw = 0;
-    uint64_t generationRaw = 0;
-    uint32_t bufferIndexRaw = 0;
-    uint64_t sequenceRaw = 0;
-    uint64_t targetTimeUsecRaw = 0;
-    uint32_t flagsRaw = 0;
+    VividFrameInfo frame;
+    uint32_t flags;
     if (vivid_display_frame_ready_body_read(reinterpret_cast<const uint8_t*>(body.constData()),
                                              static_cast<size_t>(body.size()),
-                                             &outputIdRaw,
-                                             &generationRaw,
-                                             &bufferIndexRaw,
-                                             &sequenceRaw,
-                                             &targetTimeUsecRaw,
-                                             &flagsRaw) < 0) {
+                                             &frame.outputId,
+                                             &frame.generation,
+                                             &frame.bufferIndex,
+                                             &frame.sequence,
+                                             &frame.targetTimeUsec,
+                                             &flags) < 0) {
         closeFrameFds();
         setLastError(QStringLiteral("invalid FRAME_READY body layout"));
         return;
     }
 
-    const quint32 outputId = outputIdRaw;
-    const quint64 generation = generationRaw;
-    const quint32 bufferIndex = bufferIndexRaw;
-    const quint64 sequence = sequenceRaw;
-    const quint64 targetTimeUsec = targetTimeUsecRaw;
-
+    const auto outputId = frame.outputId;
+    const auto generation = frame.generation;
+    const auto bufferIndex = frame.bufferIndex;
     if (m_outputId != 0 && outputId != m_outputId) {
         qCWarning(lcWallpaperKde, "FRAME_READY for unknown output=%u current=%u", outputId, m_outputId);
         closeFrameFds();
@@ -3428,8 +2803,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
                 "dropping FRAME_READY for released generation=%llu buffer=%u",
                 static_cast<unsigned long long>(generation),
                 bufferIndex);
-        signalReleaseSyncobj(generationState->renderNode,
-                             releaseFd,
+        signalReleaseSyncobj(generationState->drmFd, releaseFd, frame,
                              QStringLiteral("released-generation"));
         closeFrameFds();
         return;
@@ -3441,7 +2815,8 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
                   static_cast<unsigned long long>(generation),
                   bufferIndex);
         if (generationState)
-            signalReleaseSyncobj(generationState->renderNode, releaseFd, QStringLiteral("unknown-buffer"));
+            signalReleaseSyncobj(generationState->drmFd, releaseFd, frame,
+                                 QStringLiteral("unknown-buffer"));
         closeFrameFds();
         return;
     }
@@ -3451,18 +2826,12 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
                   outputId,
                   static_cast<unsigned long long>(generation),
                   bufferIndex);
-        signalReleaseSyncobj(generationState->renderNode, releaseFd, QStringLiteral("pending-config"));
+        signalReleaseSyncobj(generationState->drmFd, releaseFd, frame,
+                             QStringLiteral("pending-config"));
         closeFrameFds();
         return;
     }
 
-    const QString syncContext =
-        QStringLiteral("output=%1 generation=%2 buffer=%3 sequence=%4 target_us=%5")
-            .arg(outputId)
-            .arg(generation)
-            .arg(bufferIndex)
-            .arg(sequence)
-            .arg(targetTimeUsec);
     if (m_activeBackend == BackendVulkan) {
         /* Match Waywallen's KDE Vulkan hand-off: the socket/GUI thread only
          * replaces the pending frame. It must never submit Vulkan work or wait
@@ -3472,8 +2841,7 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
          * as an fd; the blitter imports it into a ring semaphore there. */
         signalPendingVulkanFrame(QStringLiteral("superseded"));
         if (!m_vkBackendReady) {
-            signalReleaseSyncobj(generationState->renderNode,
-                                 releaseFd,
+            signalReleaseSyncobj(generationState->drmFd, releaseFd, frame,
                                  QStringLiteral("vulkan-backend-not-ready"));
             closeFrameFds();
             return;
@@ -3483,12 +2851,10 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
             m_currentGeneration = generation;
             m_currentBuffer = bufferIndex;
             m_pendingVulkanFrame.valid = true;
-            m_pendingVulkanFrame.generation = generation;
-            m_pendingVulkanFrame.bufferIndex = bufferIndex;
+            m_pendingVulkanFrame.frame = frame;
             m_pendingVulkanFrame.acquireSyncFd = acquireFd;
             m_pendingVulkanFrame.releaseSyncobjFd = releaseFd;
-            m_pendingVulkanFrame.renderNode = generationState->renderNode;
-            m_pendingVulkanFrame.releaseContext = syncContext;
+            m_pendingVulkanFrame.drmFd = generationState->drmFd;
         }
         acquireFd = -1;
         releaseFd = -1;
@@ -3512,37 +2878,19 @@ void VividDisplay::handleFrameReady(const QByteArray& body, VividDisplayRecvStat
             superseded = std::move(m_pendingEglFrame);
 
             m_pendingEglFrame.valid = true;
-            m_pendingEglFrame.generation = generation;
-            m_pendingEglFrame.bufferIndex = bufferIndex;
-            m_pendingEglFrame.sequence = sequence;
+            m_pendingEglFrame.frame = frame;
             m_pendingEglFrame.acquireSyncFd = acquireFd;
-            m_pendingEglFrame.acquireContext = syncContext;
 
-            m_pendingEglRelease.generation = generation;
-            m_pendingEglRelease.sequence = sequence;
+            m_pendingEglRelease.frame = frame;
             m_pendingEglRelease.syncobjFd = releaseFd;
-            m_pendingEglRelease.renderNode = generationState->renderNode;
-            m_pendingEglRelease.context = syncContext;
+            m_pendingEglRelease.drmFd = generationState->drmFd;
         }
         acquireFd = -1;
         releaseFd = -1;
         closeFd(superseded.acquireSyncFd);
 
-        QQuickWindow* quickWindow = window();
-        if (!quickWindow) {
-            discardPendingEglFrame(generation);
-            signalPendingEglRelease(QStringLiteral("window-missing"), generation);
-            closeFrameFds();
-            return;
-        }
-        quickWindow->scheduleRenderJob(
-            new FunctionRenderJob([this]() {
-                renderThreadBlitEgl();
-            }),
-            QQuickWindow::BeforeSynchronizingStage);
     } else {
-        signalReleaseSyncobj(generationState->renderNode,
-                             releaseFd,
+        signalReleaseSyncobj(generationState->drmFd, releaseFd, frame,
                              QStringLiteral("backend-not-ready"));
         closeFrameFds();
         return;
@@ -3715,10 +3063,11 @@ void VividDisplay::queueGenerationResources(Generation& generation, const QStrin
     Generation pending;
     pending.id = generation.id;
     pending.outputId = generation.outputId;
-    pending.renderNode = generation.renderNode;
     pending.retired = true;
     pending.resourcesQueued = true;
     pending.buffers = std::move(generation.buffers);
+    pending.eglDisplay = std::exchange(generation.eglDisplay, EGL_NO_DISPLAY);
+    pending.externalBlitter = std::move(generation.externalBlitter);
 
     generation.retired = true;
     generation.resourcesQueued = true;
@@ -3750,19 +3099,16 @@ void VividDisplay::closeGenerationFds(Generation& generation)
     {
         QMutexLocker lock(&m_pendingVulkanMutex);
         pendingMatches = m_pendingVulkanFrame.valid &&
-            m_pendingVulkanFrame.generation == generation.id;
+            m_pendingVulkanFrame.frame.generation == generation.id;
     }
     if (pendingMatches)
         signalPendingVulkanFrame(QStringLiteral("generation-close"));
 
-    for (Buffer& buffer : generation.buffers) {
-        for (Plane& plane : buffer.planes) {
-            if (plane.fd >= 0) {
-                ::close(plane.fd);
-                plane.fd = -1;
-            }
-        }
-    }
+    // Pending frames borrow the pool's DRM file through their final release.
+    closeFd(generation.drmFd);
+    for (Buffer& buffer : generation.buffers)
+        for (VividDmaBufPlaneInfo& plane : buffer.planes)
+            closeFd(plane.fd);
 }
 
 void VividDisplay::discardPendingEglFrame(quint64 generation)
@@ -3771,7 +3117,7 @@ void VividDisplay::discardPendingEglFrame(quint64 generation)
     {
         QMutexLocker lock(&m_pendingEglMutex);
         if (!m_pendingEglFrame.valid ||
-            (generation != 0 && m_pendingEglFrame.generation != generation)) {
+            (generation != 0 && m_pendingEglFrame.frame.generation != generation)) {
             return;
         }
         pending = std::move(m_pendingEglFrame);
@@ -3788,8 +3134,8 @@ void VividDisplay::signalPendingEglRelease(const QString& reason,
     {
         QMutexLocker lock(&m_pendingEglMutex);
         if (m_pendingEglRelease.syncobjFd < 0 ||
-            (generation != 0 && m_pendingEglRelease.generation != generation) ||
-            (sequence != 0 && m_pendingEglRelease.sequence != sequence)) {
+            (generation != 0 && m_pendingEglRelease.frame.generation != generation) ||
+            (sequence != 0 && m_pendingEglRelease.frame.sequence != sequence)) {
             return;
         }
         pending = std::move(m_pendingEglRelease);
@@ -3798,10 +3144,7 @@ void VividDisplay::signalPendingEglRelease(const QString& reason,
     if (pending.syncobjFd < 0)
         return;
 
-    const QString context = pending.context.isEmpty()
-        ? reason
-        : QStringLiteral("%1 %2").arg(pending.context, reason);
-    signalReleaseSyncobj(pending.renderNode, pending.syncobjFd, context);
+    signalReleaseSyncobj(pending.drmFd, pending.syncobjFd, pending.frame, reason);
     closeFd(pending.syncobjFd);
 }
 
@@ -3818,10 +3161,7 @@ void VividDisplay::signalPendingVulkanFrame(const QString& reason)
     if (pending.releaseSyncobjFd < 0)
         return;
 
-    const QString context = pending.releaseContext.isEmpty()
-        ? reason
-        : QStringLiteral("%1 %2").arg(pending.releaseContext, reason);
-    signalReleaseSyncobj(pending.renderNode, pending.releaseSyncobjFd, context);
+    signalReleaseSyncobj(pending.drmFd, pending.releaseSyncobjFd, pending.frame, reason);
     closeFd(pending.releaseSyncobjFd);
 }
 
@@ -3868,11 +3208,7 @@ void VividDisplay::destroyImportedResourcesWithBackend(Generation& generation,
 
     for (Buffer& buffer : generation.buffers) {
         if (destroyImage && buffer.eglImage != EGL_NO_IMAGE_KHR) {
-            const EGLDisplay imageDisplay = buffer.eglDisplay != EGL_NO_DISPLAY
-                ? buffer.eglDisplay
-                : eglGetCurrentDisplay();
-            if (imageDisplay != EGL_NO_DISPLAY &&
-                destroyImage(imageDisplay, buffer.eglImage) == EGL_TRUE) {
+            if (destroyImage(generation.eglDisplay, buffer.eglImage) == EGL_TRUE) {
                 eglImages++;
             } else {
                 const EGLint error = eglGetError();
@@ -3881,7 +3217,7 @@ void VividDisplay::destroyImportedResourcesWithBackend(Generation& generation,
                           "display=%p image=%p egl=0x%x",
                           static_cast<unsigned long long>(generation.id),
                           buffer.index,
-                          static_cast<void*>(imageDisplay),
+                          static_cast<void*>(generation.eglDisplay),
                           static_cast<void*>(buffer.eglImage),
                           static_cast<unsigned>(error));
                 eglImageFailures++;
@@ -3895,7 +3231,6 @@ void VividDisplay::destroyImportedResourcesWithBackend(Generation& generation,
                           static_cast<unsigned>(destroyError));
             }
             buffer.eglImage = EGL_NO_IMAGE_KHR;
-            buffer.eglDisplay = EGL_NO_DISPLAY;
         }
         if (buffer.hasVkImage && backendReady && backend) {
             ww_vk_destroy_imported_image(backend, &buffer.vkImage);
@@ -3916,25 +3251,12 @@ void VividDisplay::destroyImportedResourcesWithBackend(Generation& generation,
     }
 }
 
-void VividDisplay::clearGenerations(bool destroyGlResources)
-{
-    retireAllGenerations(QStringLiteral("clear-generations"));
-    m_generations.clear();
-
-    if (!destroyGlResources)
-        return;
-
-    while (drainPendingGenerationResources() > 0) {
-    }
-    destroyEglShadowResources();
-}
-
-int VividDisplay::drainPendingGenerationResources()
+void VividDisplay::drainPendingGenerationResources()
 {
     {
         QMutexLocker lock(&m_pendingGenerationMutex);
         if (m_pendingGenerations.isEmpty())
-            return 0;
+            return;
     }
 
     /*
@@ -3946,13 +3268,13 @@ int VividDisplay::drainPendingGenerationResources()
      */
     static const uint64_t kRetiredPoolDrainNs = 100ull * 1000ull * 1000ull;
     if (m_vkBlitterReady && ww_vk_blitter_drain(&m_vkBlitter, kRetiredPoolDrainNs) != 0)
-        return 0;
+        return;
 
     QVector<Generation> pending;
     {
         QMutexLocker lock(&m_pendingGenerationMutex);
         if (m_pendingGenerations.isEmpty())
-            return 0;
+            return;
         pending.swap(m_pendingGenerations);
     }
 
@@ -3981,7 +3303,7 @@ int VividDisplay::drainPendingGenerationResources()
                   QOpenGLContext::currentContext() ? "current" : "missing",
                   m_vkBackendReady ? "ready" : "missing",
                   static_cast<long long>(m_pendingGenerations.size()));
-        return -EAGAIN;
+        return;
     }
 
     const int drained = pending.size();
@@ -4001,7 +3323,6 @@ int VividDisplay::drainPendingGenerationResources()
            drained,
            static_cast<long long>(remaining),
            static_cast<unsigned long long>(drainedTotal));
-    return drained;
 }
 
 void VividDisplay::destroyEglShadowResources()
@@ -4036,70 +3357,45 @@ void VividDisplay::destroyEglShadowResources()
     m_eglShadowHeight = 0;
     m_eglShadowHasContent = false;
     m_eglShadowGeneration = 0;
-    m_eglShadowBuffer = 0;
     m_eglShadowSequence = 0;
 }
 
-VividDisplay::FinalGpuCleanup* VividDisplay::takeFinalGpuCleanup()
+std::unique_ptr<VividDisplay::FinalGpuCleanup> VividDisplay::takeFinalGpuCleanup()
 {
-    retireAllGenerations(QStringLiteral("final-cleanup"));
-    m_generations.clear();
+    QMutexLocker lock(&m_pendingGenerationMutex);
+    if (m_pendingGenerations.isEmpty() && !m_vkBackendReady && !m_vkBlitterReady &&
+        !m_eglShadowTexture && !m_eglShadowReadFramebuffer && !m_eglShadowFramebuffer)
+        return {};
 
-    auto* cleanup = new FinalGpuCleanup;
-    {
-        QMutexLocker lock(&m_pendingGenerationMutex);
-        cleanup->generations.swap(m_pendingGenerations);
-    }
-
-    cleanup->vkBackend = m_vkBackend;
-    cleanup->vkBackendReady = m_vkBackendReady;
-    std::memset(&m_vkBackend, 0, sizeof(m_vkBackend));
-    m_vkBackendReady = false;
-
-    cleanup->vkBlitter = m_vkBlitter;
-    cleanup->vkBlitterReady = m_vkBlitterReady;
-    std::memset(&m_vkBlitter, 0, sizeof(m_vkBlitter));
-    m_vkBlitterReady = false;
-
-    cleanup->eglShadowTexture = m_eglShadowTexture;
-    cleanup->eglShadowReadFramebuffer = m_eglShadowReadFramebuffer;
-    cleanup->eglShadowFramebuffer = m_eglShadowFramebuffer;
-    m_eglShadowTexture = 0;
-    m_eglShadowReadFramebuffer = 0;
-    m_eglShadowFramebuffer = 0;
+    auto cleanup = std::make_unique<FinalGpuCleanup>();
+    cleanup->generations.swap(m_pendingGenerations);
+    cleanup->vkBackend = std::exchange(m_vkBackend, {});
+    cleanup->vkBackendReady = std::exchange(m_vkBackendReady, false);
+    cleanup->vkBlitter = std::exchange(m_vkBlitter, {});
+    cleanup->vkBlitterReady = std::exchange(m_vkBlitterReady, false);
+    cleanup->eglShadowTexture = std::exchange(m_eglShadowTexture, 0);
+    cleanup->eglShadowReadFramebuffer = std::exchange(m_eglShadowReadFramebuffer, 0);
+    cleanup->eglShadowFramebuffer = std::exchange(m_eglShadowFramebuffer, 0);
     m_eglShadowWidth = 0;
     m_eglShadowHeight = 0;
     m_eglShadowHasContent = false;
     m_eglShadowGeneration = 0;
-    m_eglShadowBuffer = 0;
     m_eglShadowSequence = 0;
-
     m_vkInstance = VK_NULL_HANDLE;
     m_vkPhysicalDevice = VK_NULL_HANDLE;
     m_vkDevice = VK_NULL_HANDLE;
     m_vkQueue = VK_NULL_HANDLE;
     m_vkQueueFamilyIndex = 0;
     m_vkGetInstanceProcAddr = nullptr;
-
-    const bool hasCleanup = !cleanup->generations.isEmpty() || cleanup->vkBackendReady ||
-        cleanup->vkBlitterReady || cleanup->eglShadowTexture != 0 ||
-        cleanup->eglShadowReadFramebuffer != 0 || cleanup->eglShadowFramebuffer != 0;
-    if (!hasCleanup) {
-        delete cleanup;
-        return nullptr;
-    }
     return cleanup;
 }
 
-bool VividDisplay::destroyFinalGpuCleanup(FinalGpuCleanup* cleanup)
+void VividDisplay::FinalGpuCleanup::run()
 {
-    if (!cleanup)
-        return true;
-
-    bool needsGlContext = cleanup->eglShadowTexture != 0 ||
-        cleanup->eglShadowReadFramebuffer != 0 || cleanup->eglShadowFramebuffer != 0;
+    bool needsGlContext = eglShadowTexture != 0 ||
+        eglShadowReadFramebuffer != 0 || eglShadowFramebuffer != 0;
     bool needsVulkanBackend = false;
-    for (const Generation& generation : cleanup->generations) {
+    for (const Generation& generation : generations) {
         for (const Buffer& buffer : generation.buffers) {
             needsGlContext = needsGlContext || buffer.eglImage != EGL_NO_IMAGE_KHR ||
                 buffer.glTexture != 0;
@@ -4110,47 +3406,40 @@ bool VividDisplay::destroyFinalGpuCleanup(FinalGpuCleanup* cleanup)
     if (needsGlContext && !QOpenGLContext::currentContext()) {
         qCCritical(lcWallpaperKde,
                    "final Vivid GPU cleanup reached render job without a current GL context");
-        return false;
+        return;
     }
-    if (needsVulkanBackend && !cleanup->vkBackendReady) {
+    if (needsVulkanBackend && !vkBackendReady) {
         qCCritical(lcWallpaperKde,
                    "final Vivid GPU cleanup has Vulkan imports but no live backend");
-        return false;
+        return;
     }
 
     /* The blitter may still own an armed fence referencing an imported pool.
      * Shut it down first so its wait completes before those VkImages are
      * destroyed. */
-    if (cleanup->vkBlitterReady) {
-        ww_vk_blitter_shutdown(&cleanup->vkBlitter);
-        cleanup->vkBlitterReady = false;
-    }
+    if (vkBlitterReady)
+        ww_vk_blitter_shutdown(&vkBlitter);
 
-    for (Generation& generation : cleanup->generations) {
-        destroyImportedResourcesWithBackend(generation,
-                                            &cleanup->vkBackend,
-                                            cleanup->vkBackendReady);
+    for (Generation& generation : generations) {
+        destroyImportedResourcesWithBackend(generation, &vkBackend, vkBackendReady);
     }
 
     if (needsGlContext) {
         auto* gl = QOpenGLContext::currentContext()->extraFunctions();
-        if (cleanup->eglShadowReadFramebuffer != 0)
-            gl->glDeleteFramebuffers(1, &cleanup->eglShadowReadFramebuffer);
-        if (cleanup->eglShadowFramebuffer != 0)
-            gl->glDeleteFramebuffers(1, &cleanup->eglShadowFramebuffer);
-        if (cleanup->eglShadowTexture != 0)
-            gl->glDeleteTextures(1, &cleanup->eglShadowTexture);
+        if (eglShadowReadFramebuffer != 0)
+            gl->glDeleteFramebuffers(1, &eglShadowReadFramebuffer);
+        if (eglShadowFramebuffer != 0)
+            gl->glDeleteFramebuffers(1, &eglShadowFramebuffer);
+        if (eglShadowTexture != 0)
+            gl->glDeleteTextures(1, &eglShadowTexture);
     }
 
-    if (cleanup->vkBackendReady) {
-        ww_vk_backend_unload(&cleanup->vkBackend);
-        cleanup->vkBackendReady = false;
-    }
+    if (vkBackendReady)
+        ww_vk_backend_unload(&vkBackend);
 
     qCInfo(lcWallpaperKde,
            "final Vivid GPU cleanup drained pools=%lld",
-           static_cast<long long>(cleanup->generations.size()));
-    return true;
+           static_cast<long long>(generations.size()));
 }
 
 bool VividDisplay::ensureEglShadowResources(int width, int height)
@@ -4218,14 +3507,13 @@ bool VividDisplay::ensureEglShadowResources(int width, int height)
     m_eglShadowHeight = height;
     m_eglShadowHasContent = false;
     m_eglShadowGeneration = 0;
-    m_eglShadowBuffer = 0;
     m_eglShadowSequence = 0;
     return true;
 }
 
 void VividDisplay::destroyRetiredResources()
 {
-    (void)drainPendingGenerationResources();
+    drainPendingGenerationResources();
 
     int removed = 0;
     for (qsizetype i = m_generations.size() - 1; i >= 0; --i) {
@@ -4262,106 +3550,65 @@ bool VividDisplay::isCurrentGenerationIndex(qsizetype index) const
     return true;
 }
 
-bool VividDisplay::importEglImage(Generation& generation,
-                                  Buffer&     buffer,
-                                  EGLDisplay eglDisplay)
+bool VividDisplay::importEglPool(Generation& generation)
 {
-    if (buffer.eglImage != EGL_NO_IMAGE_KHR)
-        return true;
+    generation.eglDisplay = qtWindowEglDisplay(window());
     const auto createImage = resolveEglProc<EglCreateImageKhr>("eglCreateImageKHR");
-    if (eglDisplay == EGL_NO_DISPLAY || !createImage) {
+    if (generation.eglDisplay == EGL_NO_DISPLAY || !createImage) {
         setLastError(QStringLiteral("EGL DMA-BUF image import is unavailable"));
         return false;
     }
 
-    const bool modifierIsImplicit =
-        generation.modifier == DrmFormatModInvalid ||
-        generation.modifier == DrmFormatModLinear;
-    const bool hasModifierImport =
-        eglDisplayHasExtension(eglDisplay, "EGL_EXT_image_dma_buf_import_modifiers");
-    const bool includeModifier = !modifierIsImplicit;
-    if (!hasModifierImport && !modifierIsImplicit) {
+    // The pool belongs to one EGLDisplay. Keep its capabilities with the
+    // images so a replacement pool can use a different display or driver.
+    const char* extensions = eglQueryString(generation.eglDisplay, EGL_EXTENSIONS);
+    const EglSyncApi& api = eglSyncApi();
+    generation.eglFenceExport = api.createSync && api.destroySync && api.dupNativeFenceFd &&
+        extensionListHasToken(extensions, "EGL_ANDROID_native_fence_sync");
+    if (!generation.eglFenceExport)
+        qCInfo(lcWallpaperKde, "EGL draw fence export unavailable; using next-frame releases");
+
+    const bool includeModifier = generation.modifier != DrmFormatModInvalid &&
+        generation.modifier != DrmFormatModLinear;
+    if (includeModifier &&
+        !extensionListHasToken(extensions, "EGL_EXT_image_dma_buf_import_modifiers")) {
         setLastError(QStringLiteral(
                          "modifier=0x%1 requires EGL_EXT_image_dma_buf_import_modifiers")
                          .arg(static_cast<qulonglong>(generation.modifier), 16, 16, QLatin1Char('0')));
         return false;
     }
 
-    QVector<EGLint> attrs;
-    attrs.reserve(6 + buffer.planes.size() * 10);
-    attrs << EGL_WIDTH << generation.width
-          << EGL_HEIGHT << generation.height
-          << EGL_LINUX_DRM_FOURCC_EXT << static_cast<EGLint>(generation.fourcc);
-
-    for (int i = 0; i < buffer.planes.size(); i++) {
-        const Plane& plane = buffer.planes[i];
-        const EGLint fdAttr = i == 0 ? EGL_DMA_BUF_PLANE0_FD_EXT
-            : i == 1 ? EGL_DMA_BUF_PLANE1_FD_EXT
-            : i == 2 ? EGL_DMA_BUF_PLANE2_FD_EXT
-                     : EGL_DMA_BUF_PLANE3_FD_EXT;
-        const EGLint offsetAttr = i == 0 ? EGL_DMA_BUF_PLANE0_OFFSET_EXT
-            : i == 1 ? EGL_DMA_BUF_PLANE1_OFFSET_EXT
-            : i == 2 ? EGL_DMA_BUF_PLANE2_OFFSET_EXT
-                     : EGL_DMA_BUF_PLANE3_OFFSET_EXT;
-        const EGLint pitchAttr = i == 0 ? EGL_DMA_BUF_PLANE0_PITCH_EXT
-            : i == 1 ? EGL_DMA_BUF_PLANE1_PITCH_EXT
-            : i == 2 ? EGL_DMA_BUF_PLANE2_PITCH_EXT
-                     : EGL_DMA_BUF_PLANE3_PITCH_EXT;
-        attrs << fdAttr << plane.fd
-              << offsetAttr << static_cast<EGLint>(plane.offset)
-              << pitchAttr << static_cast<EGLint>(plane.stride);
-
-        /*
-         * Import LINEAR/INVALID buffers through the implicit-modifier EGL path
-         * even when EGL_EXT_image_dma_buf_import_modifiers is available. Some
-         * NVIDIA EGL stacks expose LINEAR as modifier-aware but only allow the
-         * tagged import to bind as GL_TEXTURE_EXTERNAL_OES; Qt Quick needs a
-         * normal GL_TEXTURE_2D. Non-linear modifiers still require explicit
-         * plane modifier attributes because their auxiliary plane layout is not
-         * recoverable from fd/stride/offset alone.
-         */
-        if (includeModifier) {
-            const EGLint modLo = i == 0 ? EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
-                : i == 1 ? EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT
-                : i == 2 ? EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT
-                         : EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT;
-            const EGLint modHi = i == 0 ? EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT
-                : i == 1 ? EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT
-                : i == 2 ? EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT
-                         : EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT;
-            attrs << modLo << static_cast<EGLint>(generation.modifier & 0xffffffffull)
-                  << modHi << static_cast<EGLint>((generation.modifier >> 32) & 0xffffffffull);
+    for (Buffer& buffer : generation.buffers) {
+        const VividEglDmaBuf import {
+            .fourcc = generation.fourcc,
+            .modifier = generation.modifier,
+            .width = generation.width,
+            .height = generation.height,
+            .n_planes = generation.planesPerBuffer,
+            .planes = buffer.planes.constData(),
+        };
+        EGLImageKHR image = vivid_egl_import_dmabuf(generation.eglDisplay, createImage, &import);
+        if (image == EGL_NO_IMAGE_KHR) {
+            setLastError(QStringLiteral("eglCreateImageKHR failed with EGL error 0x%1")
+                             .arg(static_cast<uint>(eglGetError()), 0, 16));
+            return false;
         }
+
+        buffer.eglImage = image;
+
+        /* EGL_EXT_image_dma_buf_import retains the dma-buf independently; the
+         * protocol descriptors are no longer needed after image creation. */
+        for (VividDmaBufPlaneInfo& plane : buffer.planes)
+            closeFd(plane.fd);
     }
-    attrs << EGL_NONE;
-
-    EGLImageKHR image =
-        createImage(eglDisplay, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs.constData());
-    if (image == EGL_NO_IMAGE_KHR) {
-        setLastError(QStringLiteral("eglCreateImageKHR failed with EGL error 0x%1")
-                         .arg(static_cast<uint>(eglGetError()), 0, 16));
-        return false;
-    }
-
-    buffer.eglImage = image;
-    buffer.eglDisplay = eglDisplay;
-
-    /* EGL_EXT_image_dma_buf_import retains the dma-buf independently; the
-     * protocol descriptors are no longer needed after image creation. */
-    for (Plane& plane : buffer.planes)
-        closeFd(plane.fd);
 
     return true;
 }
 
-bool VividDisplay::ensureBufferImported(Generation& generation, Buffer& buffer)
+bool VividDisplay::ensureGenerationEglTextures(Generation& generation)
 {
-    if (buffer.glTexture != 0)
+    if (generation.eglTexturesReady)
         return true;
-    if (buffer.importAttempted)
-        return false;
-
-    buffer.importAttempted = true;
 
     auto* context = QOpenGLContext::currentContext();
     if (!context) {
@@ -4370,7 +3617,6 @@ bool VividDisplay::ensureBufferImported(Generation& generation, Buffer& buffer)
     }
 
     auto* gl = context->extraFunctions();
-    const auto destroyImage = resolveEglProc<EglDestroyImageKhr>("eglDestroyImageKHR");
     /* Resolve the image target through the host GL context first. NVIDIA
      * exposes distinct dispatch stubs for desktop GL and GLES. */
     auto imageTarget = reinterpret_cast<GlEglImageTargetTexture2DOes>(
@@ -4378,65 +3624,56 @@ bool VividDisplay::ensureBufferImported(Generation& generation, Buffer& buffer)
     if (!imageTarget)
         imageTarget = resolveEglProc<GlEglImageTargetTexture2DOes>(
             "glEGLImageTargetTexture2DOES");
-    if (!gl || !destroyImage || !imageTarget) {
+    if (!gl || !imageTarget) {
         setLastError(QStringLiteral("EGL DMA-BUF texture functions are unavailable"));
         return false;
     }
 
-    const EGLDisplay eglDisplay = buffer.eglDisplay != EGL_NO_DISPLAY
-        ? buffer.eglDisplay
-        : eglGetCurrentDisplay();
-    if (buffer.eglImage == EGL_NO_IMAGE_KHR &&
-        !importEglImage(generation, buffer, eglDisplay)) {
-        return false;
-    }
+    // The I/O thread imported every EGLImage at BIND_BUFFERS. Create the
+    // GL siblings together when the render thread first uses this pool.
+    const auto bindImage = [&](Buffer& buffer, GLenum target) {
+        GLuint texture = 0;
+        while (gl->glGetError() != GL_NO_ERROR) {
+        }
+        gl->glGenTextures(1, &texture);
+        gl->glBindTexture(target, texture);
+        gl->glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl->glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl->glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl->glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        imageTarget(target, buffer.eglImage);
+        const GLenum error = gl->glGetError();
+        gl->glBindTexture(target, 0);
+        if (error == GL_NO_ERROR)
+            buffer.glTexture = texture;
+        else
+            gl->glDeleteTextures(1, &texture);
+        return error;
+    };
 
-    const QString gpuMismatch =
-        bindBuffersGpuMismatchReason(generation.renderNode, generation.vendor, generation.pciAddress);
-    if (!gpuMismatch.isEmpty()) {
-        qCInfo(lcWallpaperKde,
-               "producer GPU differs from Plasma GPU; attempting DMA-BUF import: %s",
-               qPrintable(gpuMismatch));
-    }
-
-    GLuint texture = 0;
-    gl->glGenTextures(1, &texture);
-    gl->glBindTexture(GL_TEXTURE_2D, texture);
-    gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    while (gl->glGetError() != GL_NO_ERROR) {
-    }
-    imageTarget(GL_TEXTURE_2D, buffer.eglImage);
-    const GLenum importError = gl->glGetError();
-    gl->glBindTexture(GL_TEXTURE_2D, 0);
-    if (importError != GL_NO_ERROR) {
-        gl->glDeleteTextures(1, &texture);
-        destroyImage(eglDisplay, buffer.eglImage);
-        buffer.eglImage = EGL_NO_IMAGE_KHR;
-        buffer.eglDisplay = EGL_NO_DISPLAY;
-        setLastError(QStringLiteral("glEGLImageTargetTexture2DOES(GL_TEXTURE_2D) failed with GL error 0x%1")
-                         .arg(static_cast<uint>(importError), 0, 16));
-        return false;
-    }
-
-    buffer.glTexture = texture;
-
-    return true;
-}
-
-bool VividDisplay::ensureGenerationEglTextures(Generation& generation)
-{
-    /*
-     * Waywallen creates the complete set of GL texture siblings on the first
-     * render-thread frame after BIND. That makes every later FRAME_READY a
-     * fence wait plus one blit, with no slot-dependent import spike.
-     */
+    // A foreign LINEAR buffer may be sampleable only as an external texture,
+    // even if the driver advertises ordinary 2D support for local allocations.
+    // All slots have the same layout. Pick the target once for this pool.
     for (Buffer& buffer : generation.buffers) {
-        if (!ensureBufferImported(generation, buffer))
+        if (buffer.glTexture)
+            continue;
+        const GLenum target = generation.externalBlitter ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
+        GLenum error = bindImage(buffer, target);
+        if (error == GL_INVALID_OPERATION && &buffer == &generation.buffers.first()) {
+            auto blitter = QSharedPointer<QOpenGLTextureBlitter>::create();
+            if (blitter->supportsExternalOESTarget() && blitter->create()) {
+                error = bindImage(buffer, GL_TEXTURE_EXTERNAL_OES);
+                if (error == GL_NO_ERROR)
+                    generation.externalBlitter = std::move(blitter);
+            }
+        }
+        if (error != GL_NO_ERROR) {
+            setLastError(QStringLiteral("glEGLImageTargetTexture2DOES failed with GL error 0x%1")
+                             .arg(static_cast<uint>(error), 0, 16));
             return false;
+        }
     }
+    generation.eglTexturesReady = true;
     return true;
 }
 
@@ -4468,7 +3705,7 @@ bool VividDisplay::ensureVulkanBufferImported(Generation& generation, Buffer& bu
     import.modifier = generation.modifier;
     import.n_planes = generation.planesPerBuffer;
     for (uint32_t i = 0; i < import.n_planes; i++) {
-        const Plane& plane = buffer.planes.at(static_cast<int>(i));
+        const VividDmaBufPlaneInfo& plane = buffer.planes.at(static_cast<int>(i));
         import.fds[i] = plane.fd;
         import.strides[i] = plane.stride;
         import.offsets[i] = plane.offset;
@@ -4538,32 +3775,49 @@ bool VividDisplay::blitEglShadow(Generation& generation, Buffer& buffer)
         return false;
     }
 
-    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, m_eglShadowReadFramebuffer);
-    gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,
-                               GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D,
-                               buffer.glTexture,
-                               0);
     gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_eglShadowFramebuffer);
-    gl->glBlitFramebuffer(0,
-                           0,
-                           generation.width,
-                           generation.height,
-                           0,
-                           0,
-                           generation.width,
-                           generation.height,
-                           GL_COLOR_BUFFER_BIT,
-                           GL_NEAREST);
-
-    /* Match Waywallen's pool-safe teardown order: the read FBO never retains a
-     * producer texture after the copy, so a later pool drain can delete every
-     * GL sibling before destroying its EGLImage. */
-    gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,
-                               GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D,
+    if (generation.externalBlitter) {
+        // External textures cannot be framebuffer attachments. Sample into
+        // the same shadow used by the fast framebuffer copy and release the
+        // source through the same draw fence.
+        GLint viewport[4];
+        gl->glGetIntegerv(GL_VIEWPORT, viewport);
+        gl->glViewport(0, 0, generation.width, generation.height);
+        gl->glDisable(GL_BLEND);
+        gl->glActiveTexture(GL_TEXTURE0);
+        auto& blitter = *generation.externalBlitter;
+        blitter.bind(GL_TEXTURE_EXTERNAL_OES);
+        blitter.blit(buffer.glTexture, QMatrix4x4(), QOpenGLTextureBlitter::OriginBottomLeft);
+        blitter.release();
+        QQuickOpenGLUtils::resetOpenGLState();
+        gl->glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    } else {
+        gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, m_eglShadowReadFramebuffer);
+        gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,
+                                   GL_COLOR_ATTACHMENT0,
+                                   GL_TEXTURE_2D,
+                                   buffer.glTexture,
+                                   0);
+        gl->glBlitFramebuffer(0,
                                0,
-                               0);
+                               generation.width,
+                               generation.height,
+                               0,
+                               0,
+                               generation.width,
+                               generation.height,
+                               GL_COLOR_BUFFER_BIT,
+                               GL_NEAREST);
+
+        /* Match Waywallen's pool-safe teardown order: the read FBO never retains a
+         * producer texture after the copy, so a later pool drain can delete every
+         * GL sibling before destroying its EGLImage. */
+        gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,
+                                   GL_COLOR_ATTACHMENT0,
+                                   GL_TEXTURE_2D,
+                                   0,
+                                   0);
+    }
     restoreQtState();
 
     m_eglShadowHasContent = true;
@@ -4583,7 +3837,7 @@ void VividDisplay::renderThreadBlitEgl()
 
     const auto dropFrame = [&](const QString& reason) {
         closeFd(pending.acquireSyncFd);
-        signalPendingEglRelease(reason, pending.generation, pending.sequence);
+        signalPendingEglRelease(reason, pending.frame.generation, pending.frame.sequence);
     };
 
     if (m_activeBackend != BackendEgl) {
@@ -4591,8 +3845,8 @@ void VividDisplay::renderThreadBlitEgl()
         return;
     }
 
-    Generation* generation = findGeneration(pending.generation);
-    Buffer* buffer = findBuffer(generation, pending.bufferIndex);
+    Generation* generation = findGeneration(pending.frame.generation);
+    Buffer* buffer = findBuffer(generation, pending.frame.bufferIndex);
     if (!generation || !buffer || generation->retired ||
         generation->resourcesQueued ||
         generation->presentationPath != QStringLiteral("shadow-copy")) {
@@ -4601,18 +3855,15 @@ void VividDisplay::renderThreadBlitEgl()
     }
 
     if (m_eglShadowHasContent &&
-        m_eglShadowGeneration == pending.generation &&
-        m_eglShadowSequence == pending.sequence) {
+        m_eglShadowGeneration == pending.frame.generation &&
+        m_eglShadowSequence == pending.frame.sequence) {
         dropFrame(QStringLiteral("duplicate-frame"));
         return;
     }
 
-    const EGLDisplay eglDisplay = buffer->eglDisplay != EGL_NO_DISPLAY
-        ? buffer->eglDisplay
-        : qtWindowEglDisplay(window());
-    if (!enqueueEglAcquireWait(eglDisplay,
+    if (!enqueueEglAcquireWait(generation->eglDisplay,
                                pending.acquireSyncFd,
-                               pending.acquireContext)) {
+                               pending.frame)) {
         dropFrame(QStringLiteral("egl-acquire-wait-failed"));
         return;
     }
@@ -4625,8 +3876,8 @@ void VividDisplay::renderThreadBlitEgl()
             ? QStringLiteral("EGL DMA-BUF texture import or shadow-copy failed")
             : m_lastError;
         signalPendingEglRelease(QStringLiteral("egl-shadow-copy-failed"),
-                                pending.generation,
-                                pending.sequence);
+                                pending.frame.generation,
+                                pending.frame.sequence);
         QMetaObject::invokeMethod(
             this,
             [this, failedGeneration, failure]() {
@@ -4642,13 +3893,12 @@ void VividDisplay::renderThreadBlitEgl()
         return;
     }
 
-    m_eglShadowGeneration = pending.generation;
-    m_eglShadowBuffer = pending.bufferIndex;
-    m_eglShadowSequence = pending.sequence;
+    m_eglShadowGeneration = pending.frame.generation;
+    m_eglShadowSequence = pending.frame.sequence;
     {
         QMutexLocker lock(&m_pendingVulkanMutex);
-        m_currentGeneration = pending.generation;
-        m_currentBuffer = pending.bufferIndex;
+        m_currentGeneration = pending.frame.generation;
+        m_currentBuffer = pending.frame.bufferIndex;
     }
 
     /*
@@ -4660,18 +3910,20 @@ void VividDisplay::renderThreadBlitEgl()
      * If no fence can be exported the pending release stays in place and the
      * next FRAME_READY signals it exactly as before.
      */
-    int drawFenceFd = exportEglDrawFence(eglDisplay, pending.acquireContext);
+    int drawFenceFd = generation->eglFenceExport
+        ? exportEglDrawFence(generation->eglDisplay, pending.frame)
+        : -1;
     if (drawFenceFd >= 0) {
         PendingEglRelease attached;
         {
             QMutexLocker lock(&m_pendingEglMutex);
             if (m_pendingEglRelease.syncobjFd >= 0 &&
-                m_pendingEglRelease.generation == pending.generation &&
-                m_pendingEglRelease.sequence == pending.sequence &&
-                attachReleaseSyncFile(m_pendingEglRelease.renderNode,
-                                      m_pendingEglRelease.syncobjFd,
-                                      drawFenceFd,
-                                      m_pendingEglRelease.context)) {
+                m_pendingEglRelease.frame.generation == pending.frame.generation &&
+                m_pendingEglRelease.frame.sequence == pending.frame.sequence &&
+                finishRelease(m_pendingEglRelease.drmFd,
+                              m_pendingEglRelease.syncobjFd,
+                              drawFenceFd,
+                              m_pendingEglRelease.frame)) {
                 attached = std::move(m_pendingEglRelease);
                 m_pendingEglRelease = PendingEglRelease {};
             }
@@ -4699,17 +3951,14 @@ bool VividDisplay::ensureVulkanShadowCopy(Generation& generation,
         closeFd(pending.acquireSyncFd);
         if (pending.releaseSyncobjFd < 0)
             return;
-        const QString context = pending.releaseContext.isEmpty()
-            ? reason
-            : QStringLiteral("%1 %2").arg(pending.releaseContext, reason);
-        signalReleaseSyncobj(pending.renderNode, pending.releaseSyncobjFd, context);
+        signalReleaseSyncobj(pending.drmFd, pending.releaseSyncobjFd, pending.frame, reason);
         closeFd(pending.releaseSyncobjFd);
     };
 
-    if (pending.generation != generation.id || pending.bufferIndex != buffer.index) {
+    if (pending.frame.generation != generation.id || pending.frame.bufferIndex != buffer.index) {
         setLastError(QStringLiteral("Vulkan pending frame changed generation=%1 buffer=%2 expected generation=%3 buffer=%4")
-                         .arg(pending.generation)
-                         .arg(pending.bufferIndex)
+                         .arg(pending.frame.generation)
+                         .arg(pending.frame.bufferIndex)
                          .arg(generation.id)
                          .arg(buffer.index));
         releaseWithoutCopy(QStringLiteral("pending-frame-mismatch"));
@@ -4770,13 +4019,7 @@ bool VividDisplay::ensureVulkanShadowCopy(Generation& generation,
      * completion fence. Qt samples only the local shadow image, ordered after
      * the copy by queue submission order and the blitter's final barrier.
      */
-    VulkanReleaseSignalContext signalContext {
-        pending.renderNode,
-        pending.releaseContext.isEmpty()
-            ? QStringLiteral("qt-render-thread-shadow-copy-complete")
-            : QStringLiteral("%1 qt-render-thread-shadow-copy-complete")
-                  .arg(pending.releaseContext),
-    };
+    VulkanReleaseSignalContext signalContext { pending.drmFd, pending.frame };
     const int blitRc = ww_vk_blitter_blit(&m_vkBlitter,
                                           buffer.vkImage.image,
                                           static_cast<uint32_t>(generation.width),
@@ -4818,8 +4061,8 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
         pendingVulkanFrame = m_pendingVulkanFrame;
         m_pendingVulkanFrame = PendingVulkanFrame {};
         if (pendingVulkanFrame.valid) {
-            m_currentGeneration = pendingVulkanFrame.generation;
-            m_currentBuffer = pendingVulkanFrame.bufferIndex;
+            m_currentGeneration = pendingVulkanFrame.frame.generation;
+            m_currentBuffer = pendingVulkanFrame.frame.bufferIndex;
         }
         currentGeneration = m_currentGeneration;
         currentBuffer = m_currentBuffer;
@@ -4843,8 +4086,9 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
     auto releasePendingVulkanFrame = [&](const QString& reason) {
         closeFd(pendingVulkanFrame.acquireSyncFd);
         if (pendingVulkanFrame.releaseSyncobjFd >= 0) {
-            signalReleaseSyncobj(pendingVulkanFrame.renderNode,
+            signalReleaseSyncobj(pendingVulkanFrame.drmFd,
                                  pendingVulkanFrame.releaseSyncobjFd,
+                                 pendingVulkanFrame.frame,
                                  reason);
             closeFd(pendingVulkanFrame.releaseSyncobjFd);
         }
@@ -4918,11 +4162,7 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
             return nullptr;
         }
     } else {
-        /*
-         * EGL import and blit are arrival-driven render jobs, matching
-         * Waywallen. updatePaintNode only exposes the persistent consumer
-         * shadow; unrelated QSG repaints never recopy a producer buffer.
-         */
+        // beforeSynchronizing has already copied any pending EGL frame.
         if (m_eglShadowTexture == 0 || !m_eglShadowHasContent) {
             delete oldNode;
             return nullptr;
@@ -4956,20 +4196,28 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
         transformNode->appendChildNode(textureNode);
     }
 
-    QSGTexture* texture = nullptr;
+    // A new frame changes the pixels in the persistent shadow. Qt can keep
+    // its texture wrapper (and Vulkan image view) until that storage changes.
+    const QSize size(presentationWidth, presentationHeight);
+    QSGTexture* texture = textureNode->texture();
+    if (texture && texture->textureSize() != size)
+        texture = nullptr;
     if (useVulkan) {
-        texture = QNativeInterface::QSGVulkanTexture::fromNative(
-            ww_vk_blitter_shadow(&m_vkBlitter),
-            ww_vk_blitter_shadow_layout(&m_vkBlitter),
-            quickWindow,
-            QSize(presentationWidth, presentationHeight),
-            QQuickWindow::TextureHasAlphaChannel);
+        using Texture = QNativeInterface::QSGVulkanTexture;
+        const auto image = ww_vk_blitter_shadow(&m_vkBlitter);
+        const auto layout = ww_vk_blitter_shadow_layout(&m_vkBlitter);
+        const auto* current = texture ? texture->nativeInterface<Texture>() : nullptr;
+        if (!current || current->nativeImage() != image || current->nativeImageLayout() != layout) {
+            texture = Texture::fromNative(image, layout, quickWindow, size,
+                                          QQuickWindow::TextureHasAlphaChannel);
+        }
     } else {
-        texture = QNativeInterface::QSGOpenGLTexture::fromNative(
-            m_eglShadowTexture,
-            quickWindow,
-            QSize(presentationWidth, presentationHeight),
-            QQuickWindow::TextureHasAlphaChannel);
+        using Texture = QNativeInterface::QSGOpenGLTexture;
+        const auto* current = texture ? texture->nativeInterface<Texture>() : nullptr;
+        if (!current || current->nativeTexture() != m_eglShadowTexture) {
+            texture = Texture::fromNative(m_eglShadowTexture, quickWindow, size,
+                                          QQuickWindow::TextureHasAlphaChannel);
+        }
     }
     if (!texture) {
         delete transformNode;
@@ -4977,7 +4225,14 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
             signalPendingVulkanFrame(QStringLiteral("texture-node-failed"));
         return nullptr;
     }
-    textureNode->setTexture(texture);
+    if (texture != textureNode->texture()) {
+        textureNode->setTexture(texture);
+        // The same source rect covers different normalized coordinates after
+        // a resize, even when OpenGL reuses the original texture name.
+        textureNode->markDirty(QSGNode::DirtyGeometry);
+    } else {
+        textureNode->markDirty(QSGNode::DirtyMaterial);
+    }
 
     const QRectF bounds = boundingRect();
     const QRectF source = m_sourceRect.width() > 0 && m_sourceRect.height() > 0
@@ -5020,7 +4275,6 @@ QSGNode* VividDisplay::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
         transformNode->markDirty(QSGNode::DirtyMatrix);
     }
 
-    textureNode->markDirty(QSGNode::DirtyGeometry);
     return transformNode;
 }
 
@@ -5055,8 +4309,6 @@ void VividDisplay::geometryPropertyChanged()
     emit displayGeometryChanged();
     if (isComponentComplete())
         refreshOutputSnapshot();
-    if (m_fd >= 0 || m_connecting)
-        requestReconnect();
 }
 
 bool VividDisplay::eventFilter(QObject* object, QEvent* event)

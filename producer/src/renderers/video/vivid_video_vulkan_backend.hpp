@@ -7,22 +7,21 @@
 
 #pragma once
 
-#include "vivid_gpu_devices.h"
+#include "vivid_vulkan_dmabuf.h"
+#include "vivid_vulkan_transfer.hpp"
 #include "vivid_video_producer.h"
+#ifdef WP_VIDEO_HAS_CUDA
+#include "Video/CudaVulkanBuffer.hpp"
+#endif
 
 #include <drm/drm_fourcc.h>
-#include <ffnvcodec/dynlink_cuda.h>
 #include <gst/gst.h>
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <memory>
 #include <optional>
-#include <string>
 #include <vector>
-
-extern "C" {
-typedef struct _GstCudaContext GstCudaContext;
-}
 
 constexpr guint64 VIVID_VIDEO_DMABUF_MODIFIER = DRM_FORMAT_MOD_LINEAR;
 constexpr guint VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT =
@@ -34,13 +33,6 @@ enum class VividVideoVulkanExportMemory
     DeviceLocal,
 };
 
-struct VividVideoVulkanFormatCap
-{
-    uint32_t fourcc { 0 };
-    uint64_t modifier { 0 };
-    uint32_t plane_count { 1 };
-};
-
 struct VividVideoVulkanExportRequest
 {
     uint32_t fourcc { 0 };
@@ -50,20 +42,9 @@ struct VividVideoVulkanExportRequest
     VividVideoVulkanExportMemory memory { VividVideoVulkanExportMemory::HostVisible };
 };
 
-/*
- * Private video upload detail, not a GPU selection policy.
- *
- * render-device resolves the physical GPU before this backend is reached. This
- * enum only describes the memory shape produced by the decoder and the matching
- * upload/import path used to fill the Vulkan DMA-BUF export ring on that exact
- * GPU.
- */
-enum class VideoFrameTransferPath
-{
-    None,
-    CudaNv12,
-    VaMemoryBgra,
-};
+namespace wallpaper::video {
+class FrameFormat;
+}
 
 enum class VideoFillMode
 {
@@ -71,6 +52,20 @@ enum class VideoFillMode
     Fill = 2,
     Stretch = 3,
 };
+
+// The CUDA sampler accepts fractional source coordinates. Vulkan blits and
+// CPU conversion round the same placement to whole pixels at the boundary.
+struct VideoPlacement
+{
+    double src_x, src_y;
+    double sample_width, sample_height;
+    uint32_t dst_x, dst_y;
+    uint32_t draw_width, draw_height;
+};
+
+VideoPlacement
+compute_video_placement(VideoFillMode mode, uint32_t src_width, uint32_t src_height,
+                        uint32_t dst_width, uint32_t dst_height);
 
 /*
  * The direct-video path owns its Vulkan runtime because it can run without any
@@ -80,7 +75,7 @@ enum class VideoFillMode
  */
 struct VividVideoVulkanExportImage
 {
-    static constexpr uint32_t kMaxPlanes = 4;
+    static constexpr uint32_t kMaxPlanes = vivid::vulkan::kMaxPlanes;
 
     VkDevice device { VK_NULL_HANDLE };
     VkImage image { VK_NULL_HANDLE };
@@ -110,30 +105,9 @@ struct VividVideoVulkanExportImage
     void reset();
 };
 
-struct VividVideoCudaExternalBuffer
-{
-    VkDevice device { VK_NULL_HANDLE };
-    VkBuffer buffer { VK_NULL_HANDLE };
-    VkDeviceMemory memory { VK_NULL_HANDLE };
-    VkDeviceSize size { 0 };
-    int fd { -1 };
-    CUexternalMemory cuda_memory {};
-    CUdeviceptr cuda_ptr {};
-    GstCudaContext* cuda_context { nullptr };
-
-    VividVideoCudaExternalBuffer() = default;
-    VividVideoCudaExternalBuffer(const VividVideoCudaExternalBuffer&) = delete;
-    VividVideoCudaExternalBuffer& operator=(const VividVideoCudaExternalBuffer&) = delete;
-    VividVideoCudaExternalBuffer(VividVideoCudaExternalBuffer&& other) noexcept;
-    VividVideoCudaExternalBuffer& operator=(VividVideoCudaExternalBuffer&& other) noexcept;
-    ~VividVideoCudaExternalBuffer();
-
-    explicit operator bool() const;
-    void reset();
-};
-
+#ifdef WP_VIDEO_HAS_CUDA
 /*
- * GPU-side ordering between the CUDA NV12->RGBA kernel and the Vulkan
+ * GPU-side ordering between the CUDA YUV420->RGBA kernel and the Vulkan
  * buffer->image copy, replacing the historical CuStreamSynchronize +
  * vkQueueWaitIdle CPU stalls:
  *
@@ -166,84 +140,77 @@ struct VividVideoCudaSyncInterop
 
     void reset();
 };
+#endif
 
 struct VividVideoVulkanImportedImage
 {
+    GstBuffer* buffer { nullptr };
     VkDevice device { VK_NULL_HANDLE };
     VkImage image { VK_NULL_HANDLE };
     VkDeviceMemory memory { VK_NULL_HANDLE };
     VkFormat format { VK_FORMAT_UNDEFINED };
     uint32_t width { 0 };
     uint32_t height { 0 };
-    /*
-     * True when the driver reports linear sampling for this format/modifier
-     * tuple, so the scale blit into the export ring may use bilinear filtering
-     * instead of point sampling.
-     */
-    bool linear_filter { false };
+    VkFormatFeatureFlags features { 0 };
+
+    bool supports_linear_filter() const
+    {
+        constexpr auto required = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        return (features & required) == required;
+    }
 
     VividVideoVulkanImportedImage() = default;
     VividVideoVulkanImportedImage(const VividVideoVulkanImportedImage&) = delete;
     VividVideoVulkanImportedImage& operator=(const VividVideoVulkanImportedImage&) = delete;
-    VividVideoVulkanImportedImage(VividVideoVulkanImportedImage&& other) noexcept;
-    VividVideoVulkanImportedImage& operator=(VividVideoVulkanImportedImage&& other) noexcept;
     ~VividVideoVulkanImportedImage();
-
-    explicit operator bool() const;
-    void reset();
 };
 
 struct VividVideoVulkanBackend
 {
     VkInstance instance { VK_NULL_HANDLE };
-    VkPhysicalDevice physical_device { VK_NULL_HANDLE };
+    vivid::vulkan::TransferCaps transfer;
     VkDevice device { VK_NULL_HANDLE };
-    VkPhysicalDeviceMemoryProperties memory_properties {};
     VkQueue graphics_queue { VK_NULL_HANDLE };
-    uint32_t graphics_queue_family { 0 };
     VkCommandPool command_pool { VK_NULL_HANDLE };
-    VkCommandBuffer command_buffer { VK_NULL_HANDLE };
     PFN_vkGetMemoryFdKHR get_memory_fd { nullptr };
+    VividVulkanDmaBufImporter importer {};
     PFN_vkGetSemaphoreFdKHR get_semaphore_fd { nullptr };
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties {
         nullptr
     };
-    /*
-     * Async CUDA upload path: one command buffer + fence per export slot so the
-     * CPU only ever waits on the submission from a full ring rotation ago, and
-     * one exportable binary semaphore per slot whose SYNC_FD becomes the frame's
-     * explicit acquire fence for the display transport.
-     */
+    // The CPU converter reuses one mapped buffer, so it also reuses one
+    // submission. CUDA can order successive writes on the GPU and records
+    // a separate submission per export slot.
+    struct Upload
+    {
+        VkCommandBuffer command { VK_NULL_HANDLE };
+        VkFence fence { VK_NULL_HANDLE };
+        VkSemaphore acquire { VK_NULL_HANDLE };
+        bool pending { false };
+
+        bool wait(VkDevice device);
+    };
+    std::array<Upload, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> uploads {};
     bool async_cuda_capable { false };
-    std::array<VkCommandBuffer, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_command_buffers {};
-    std::array<VkFence, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_fences {};
-    std::array<VkSemaphore, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_acquire_semaphores {};
-    std::array<bool, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> slot_fence_in_flight {};
+#ifdef WP_VIDEO_HAS_CUDA
     VividVideoCudaSyncInterop cuda_sync;
+    std::unique_ptr<wallpaper::video::CudaVulkanBuffer> cuda_rgba_buffer;
+#endif
+
+    // The import and the decoder slot share the upload fence lifetime.
+    std::optional<VividVideoVulkanImportedImage> pending_import;
+
+    // Allocated only for software decoding, shared across export slots.
+    VkBuffer staging_buffer { VK_NULL_HANDLE };
+    VkDeviceMemory staging_memory { VK_NULL_HANDLE };
+    void* staging_mapped { nullptr };
     std::array<VividVideoVulkanExportImage, VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT> images {};
+    VkFormatFeatureFlags target_features { 0 };
     VkFormat target_format { VK_FORMAT_R8G8B8A8_UNORM };
     guint32 target_fourcc { DRM_FORMAT_ABGR8888 };
     uint64_t target_modifier { DRM_FORMAT_MOD_LINEAR };
-    uint32_t presented_index { 0 };
-    uint32_t ready_index { 1 };
-    uint32_t in_progress_index { 2 };
-    bool dirty { false };
-    bool export_requires_dedicated { false };
-    bool export_forbids_device_local_memory { false };
-    std::string device_name;
-
-    /*
-     * Imported VA frames are re-created every sample, so the per-tuple format
-     * feature query is cached here instead of being repeated for each frame.
-     */
-    struct ImportedFormatFeatures
-    {
-        VkFormat format { VK_FORMAT_UNDEFINED };
-        uint64_t modifier { 0 };
-        VkFormatFeatureFlags features { 0 };
-    };
-    std::vector<ImportedFormatFeatures> imported_format_features;
-
+    uint32_t in_progress_index { VIVID_VIDEO_VULKAN_EXPORT_BUFFER_COUNT - 1 };
     /*
      * Minification chain for imported VA frames. A linear blit only reaches two
      * source texels per output pixel, so a downscale beyond 2x is split into
@@ -268,33 +235,24 @@ struct VividVideoVulkanBackend
     VividVideoVulkanBackend& operator=(const VividVideoVulkanBackend&) = delete;
     ~VividVideoVulkanBackend();
 
-    /*
-     * The device is the one resolved from the configured render-device value;
-     * choose_physical_device() matches its Vulkan deviceUUID exactly instead
-     * of scoring candidates, so video can never land on a different card than
-     * the scene backend for the same configuration.
-     */
-    bool ensure(const VividGpuDevice&        gpu_device,
-                VideoFrameTransferPath       transfer_path,
+    bool probe(const VividGpuDevice& gpu_device);
+    bool ensure(const VividGpuDevice& gpu_device,
                 uint32_t width,
                 uint32_t height,
                 const VividVideoVulkanExportRequest& request);
+    void release_output();
     void reset();
-    static std::vector<VividVideoVulkanFormatCap> query_export_caps(
-        const VividGpuDevice& gpu_device,
-        VkImageUsageFlags     usage);
 
     VividVideoVulkanExportImage& in_progress_image();
     guint32 in_progress_buffer_index() const { return in_progress_index; }
     void mark_frame_ready();
-    VividVideoVulkanExportImage* eat_frame();
 
     const auto& export_images() const { return images; }
     guint32 drm_fourcc() const { return target_fourcc; }
     guint64 drm_modifier() const { return target_modifier; }
 
-    std::optional<VividVideoCudaExternalBuffer>
-    create_cuda_external_transfer_buffer(guint64 size, GstCudaContext* cuda_context);
+#ifdef WP_VIDEO_HAS_CUDA
+    bool ensure_cuda_buffer(const wallpaper::video::CudaFrame& frame, VkDeviceSize size);
 
     /*
      * Async CUDA/Vulkan ordering helpers. ensure_cuda_sync_interop() may fail
@@ -306,19 +264,20 @@ struct VividVideoVulkanBackend
     bool cuda_sync_interop_valid() const { return cuda_sync.valid; }
     bool cuda_stream_wait_copy_done(CUstream stream);
     bool cuda_stream_signal_kernel_done(CUstream stream);
+#endif
 
-    /*
-     * On the async path *out_acquire_fd receives a SYNC_FD that signals when
-     * the copy into the export slot completes; on the synchronous fallback it
-     * stays -1 (the worker publishes a pre-signaled fence as before).
-     */
-    bool submit_rgba_buffer(const VividVideoCudaExternalBuffer& rgba_buffer,
-                            int* out_acquire_fd);
+    // Success transfers ownership of the acquire SYNC_FD to the caller.
+    // Synchronous uploads leave it at -1 for the worker's signaled fence.
+    bool submit_upload(Upload& upload, bool from_cuda, int& acquire_fd);
+    bool submit_rgba_buffer(VkBuffer rgba_buffer, int& acquire_fd);
+    bool submit_software_frame(wallpaper::video::FrameFormat& format,
+                               GstBuffer* buffer, VideoFillMode mode, int& acquire_fd);
 
-    std::optional<VividVideoVulkanImportedImage>
-    import_va_dmabuf_rgba_image(GstCaps* caps, GstBuffer* buffer);
-    std::optional<VividVideoVulkanImportedImage>
-    export_va_memory_rgba_image(GstCaps* caps, GstBuffer* buffer);
+    const VividVideoVulkanImportedImage*
+    submit_va_frame(const wallpaper::video::FrameFormat& format,
+                    GstBuffer* buffer, VideoFillMode fill_mode, int& acquire_fd);
+
+private:
     bool submit_imported_image(const VividVideoVulkanImportedImage& source,
-                               VideoFillMode fill_mode);
+                               VideoFillMode fill_mode, int& acquire_fd);
 };

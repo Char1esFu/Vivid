@@ -21,9 +21,7 @@ struct SceneWorker {
     VividSceneProducerBufferSet pool {};
     GThread* frame_thread { nullptr };
     GMutex backend_lock;
-    GMutex state_lock;
     VividRendererFramePump pump;
-    bool locks_initialized { false };
     bool playing { true };
     bool muted { false };
     double volume { 1.0 };
@@ -113,7 +111,6 @@ bool apply_settings_json(SceneWorker* worker,
                             "scene runtime fps/content-fit/gfx-reflections/gfx-volumetrics/gfx-shadows/gfx-postprocessing/gfx-antialiasing/gfx-texture-resolution is invalid");
         return false;
     }
-    g_mutex_lock(&worker->state_lock);
     worker->fps = fps;
     worker->content_fit = content_fit;
     worker->gfx_reflections = gfx_reflections;
@@ -122,7 +119,6 @@ bool apply_settings_json(SceneWorker* worker,
     worker->gfx_postprocessing = gfx_postprocessing;
     worker->gfx_antialiasing = gfx_antialiasing;
     worker->gfx_texture_resolution = gfx_texture_resolution;
-    g_mutex_unlock(&worker->state_lock);
     if (allow_properties && json_object_has_member(object, "user-properties")) {
         JsonNode* properties = json_object_get_member(object, "user-properties");
         g_autofree gchar* serialized = json_to_string(properties, FALSE);
@@ -134,16 +130,6 @@ bool apply_settings_json(SceneWorker* worker,
 
 bool configure_scene(SceneWorker* worker, GError** error)
 {
-    g_mutex_lock(&worker->state_lock);
-    const int content_fit = worker->content_fit;
-    const int fps = worker->fps;
-    const bool gfx_reflections = worker->gfx_reflections;
-    const int gfx_volumetrics = worker->gfx_volumetrics;
-    const int gfx_shadows = worker->gfx_shadows;
-    const int gfx_postprocessing = worker->gfx_postprocessing;
-    const int gfx_antialiasing = worker->gfx_antialiasing;
-    const int gfx_texture_resolution = worker->gfx_texture_resolution;
-    g_mutex_unlock(&worker->state_lock);
     g_mutex_lock(&worker->backend_lock);
     const gboolean configured = vivid_scene_producer_configure(
         worker->producer,
@@ -151,14 +137,14 @@ bool configure_scene(SceneWorker* worker, GError** error)
         worker->common.properties_json,
         worker->muted,
         worker->volume,
-        content_fit,
-        fps,
-        gfx_reflections,
-        gfx_volumetrics,
-        gfx_shadows,
-        gfx_postprocessing,
-        gfx_antialiasing,
-        gfx_texture_resolution,
+        worker->content_fit,
+        worker->fps,
+        worker->gfx_reflections,
+        worker->gfx_volumetrics,
+        worker->gfx_shadows,
+        worker->gfx_postprocessing,
+        worker->gfx_antialiasing,
+        worker->gfx_texture_resolution,
         worker->common.render_node,
         &worker->common.gpu);
     if (configured)
@@ -212,7 +198,7 @@ bool publish_scene_caps(SceneWorker* worker,
             .plane_count = gpu.scene_dmabuf_caps[i].plane_count,
         };
     }
-    const guint32 memory_hints = gpu.scene_dmabuf_n_caps > 1
+    const guint32 memory_hints = vivid_gpu_device_has_scene_modifiers(&gpu)
         ? VIVID_RENDERER_MEMORY_HINT_DEVICE_LOCAL
         : VIVID_RENDERER_MEMORY_HINT_HOST_VISIBLE;
     LOG_INFO("VividSceneRenderer: publishing %u GPU-filtered DMA-BUF capabilities "
@@ -237,6 +223,14 @@ bool publish_scene_caps(SceneWorker* worker,
         error);
 }
 
+void scene_load_error(const gchar* message, gpointer user_data)
+{
+    vivid_renderer_host_report_error(static_cast<VividRendererHost*>(user_data),
+                                     VIVID_RENDERER_ERROR_BACKEND_INIT,
+                                     VIVID_RENDERER_STAGE_BACKEND_INIT,
+                                     message);
+}
+
 gboolean scene_initialize(VividRendererHost* host,
                           const VividRendererHostInit* init,
                           guint64 request_id,
@@ -245,11 +239,9 @@ gboolean scene_initialize(VividRendererHost* host,
 {
     auto* worker = static_cast<SceneWorker*>(backend_data);
     g_mutex_init(&worker->backend_lock);
-    g_mutex_init(&worker->state_lock);
     worker->playing =
         (init->playback_flags & VIVID_RENDERER_PLAYBACK_FLAG_PLAYING) != 0;
     vivid_renderer_frame_pump_init(&worker->pump, worker->playing);
-    worker->locks_initialized = true;
     worker->muted =
         (init->playback_flags & VIVID_RENDERER_PLAYBACK_FLAG_MUTED) != 0;
     worker->volume = std::clamp(static_cast<double>(init->volume), 0.0, 1.0);
@@ -276,6 +268,7 @@ gboolean scene_initialize(VividRendererHost* host,
     const VividRendererReleaseGate gate =
         vivid_renderer_worker_common_release_gate(&worker->common);
     vivid_scene_producer_set_release_gate(worker->producer, &gate);
+    vivid_scene_producer_set_load_error_callback(worker->producer, scene_load_error, host);
     vivid_scene_producer_set_frame_callback(worker->producer,
                                             scene_frame_event,
                                             worker);
@@ -317,13 +310,20 @@ bool prepare_scene_pool(SceneWorker* worker,
             &worker->pool);
         const VividSceneProducerDmaBufPrepareStatus status =
             vivid_scene_producer_get_last_dmabuf_prepare_status(worker->producer);
-        if (!prepared)
-            vivid_scene_producer_request_frame(worker->producer, "worker-negotiation");
         g_mutex_unlock(&worker->backend_lock);
         if (prepared)
             return true;
-        if (status == VIVID_SCENE_PRODUCER_DMABUF_PREPARE_UNSUPPORTED)
-            break;
+        if (status == VIVID_SCENE_PRODUCER_DMABUF_PREPARE_UNSUPPORTED) {
+            g_set_error(error,
+                        G_IO_ERROR,
+                        G_IO_ERROR_NOT_SUPPORTED,
+                        "scene cannot create a Vulkan DMA-BUF pool for %ux%u modifier=0x%016"
+                        G_GINT64_MODIFIER "x",
+                        negotiation.width,
+                        negotiation.height,
+                        negotiation.modifier);
+            return false;
+        }
         g_usleep(static_cast<gulong>(VIVID_RENDERER_BACKEND_READY_POLL_INTERVAL_MS) *
                   1000u);
     }
@@ -338,40 +338,6 @@ bool prepare_scene_pool(SceneWorker* worker,
     return false;
 }
 
-bool convert_scene_pool(const VividSceneProducerBufferSet& source,
-                        VividRendererWorkerPool& target)
-{
-    if (source.n_buffers == 0 ||
-        source.n_buffers > VIVID_RENDERER_MAX_POOL_BUFFERS)
-        return false;
-    target = {
-        .width = source.width,
-        .height = source.height,
-        .fourcc = source.fourcc,
-        .modifier = source.modifier,
-        .premultiplied = source.premultiplied,
-        .n_buffers = source.n_buffers,
-    };
-    for (guint32 i = 0; i < source.n_buffers; i++) {
-        const auto& source_buffer = source.buffers[i];
-        auto& target_buffer = target.buffers[i];
-        if (source_buffer.n_planes == 0 ||
-            source_buffer.n_planes > VIVID_RENDERER_MAX_PLANES)
-            return false;
-        target_buffer.index = source_buffer.index;
-        target_buffer.n_planes = source_buffer.n_planes;
-        for (guint32 plane = 0; plane < source_buffer.n_planes; plane++) {
-            target_buffer.planes[plane] = {
-                .fd = source_buffer.planes[plane].fd,
-                .stride = source_buffer.planes[plane].stride,
-                .offset = source_buffer.planes[plane].offset,
-                .size = source_buffer.size,
-            };
-        }
-    }
-    return true;
-}
-
 void scene_frame_event(gpointer user_data)
 {
     auto* worker = static_cast<SceneWorker*>(user_data);
@@ -381,15 +347,9 @@ void scene_frame_event(gpointer user_data)
 gpointer scene_frame_thread(gpointer user_data)
 {
     auto* worker = static_cast<SceneWorker*>(user_data);
-    for (;;) {
-        g_mutex_lock(&worker->state_lock);
-        const int fps = worker->fps;
-        g_mutex_unlock(&worker->state_lock);
-        const gint64 interval_usec = G_USEC_PER_SEC /
-            static_cast<gint64>(std::max(fps, 1));
-        if (!vivid_renderer_frame_pump_wait(&worker->pump, interval_usec))
-            break;
-
+    // The render thread already enforces the scene FPS. A second clock
+    // would let an empty poll delay a completed slot by an entire frame.
+    while (vivid_renderer_frame_pump_wait(&worker->pump, 0, 0)) {
         VividSceneProducerFrame frame {};
         frame.acquire_sync_fd = -1;
         g_mutex_lock(&worker->backend_lock);
@@ -417,12 +377,10 @@ gpointer scene_frame_thread(gpointer user_data)
 void stop_frame_thread(SceneWorker* worker)
 {
     vivid_renderer_frame_pump_stop(&worker->pump);
-    g_mutex_lock(&worker->state_lock);
-    GThread* thread = worker->frame_thread;
-    worker->frame_thread = nullptr;
-    g_mutex_unlock(&worker->state_lock);
-    if (thread)
-        g_thread_join(thread);
+    if (worker->frame_thread) {
+        g_thread_join(worker->frame_thread);
+        worker->frame_thread = nullptr;
+    }
 }
 
 gboolean scene_negotiate(VividRendererHost* host,
@@ -442,26 +400,17 @@ gboolean scene_negotiate(VividRendererHost* host,
         !prepare_scene_pool(worker, negotiation, error)) {
         return FALSE;
     }
-    VividRendererWorkerPool pool {};
-    if (!convert_scene_pool(worker->pool, pool)) {
-        g_set_error_literal(error,
-                            G_IO_ERROR,
-                            G_IO_ERROR_INVALID_DATA,
-                            "scene backend produced invalid pool metadata");
-        return FALSE;
-    }
     if (!vivid_renderer_worker_common_publish_pool(&worker->common,
                                                    packet->header.request_id,
                                                    &negotiation,
-                                                   &pool,
+                                                   &worker->pool,
+                                                   TRUE,
                                                    error)) {
         return FALSE;
     }
     vivid_renderer_frame_pump_start(&worker->pump);
-    g_mutex_lock(&worker->state_lock);
     worker->frame_thread =
         g_thread_new("vivid-scene-ipc", scene_frame_thread, worker);
-    g_mutex_unlock(&worker->state_lock);
     g_mutex_lock(&worker->backend_lock);
     vivid_scene_producer_request_frame(worker->producer, "worker-first-frame");
     g_mutex_unlock(&worker->backend_lock);
@@ -493,11 +442,6 @@ gboolean scene_runtime(VividRendererHost* host,
         if (!apply_settings_json(worker, json, true, error) ||
             !configure_scene(worker, error))
             return FALSE;
-        /*
-         * A reconfigure can render a one-shot frame even while playback is
-         * paused; wake the relay so that frame is published promptly.
-         */
-        vivid_renderer_frame_pump_notify(&worker->pump);
         break;
     }
     case VIVID_RENDERER_MSG_SET_PLAYBACK: {
@@ -537,27 +481,13 @@ gboolean scene_runtime(VividRendererHost* host,
         break;
     }
     case VIVID_RENDERER_MSG_SET_AUDIO_SAMPLES: {
-        const guint32 count = vivid_renderer_wire_read_u32(
-            packet->payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_COUNT_OFFSET);
-        GVariantBuilder builder;
-        g_variant_builder_init(&builder, G_VARIANT_TYPE("ad"));
-        for (guint32 i = 0; i < count; i++) {
-            const float sample = vivid_renderer_wire_read_f32(
-                packet->payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES +
-                static_cast<gsize>(i) * sizeof(float));
-            if (!std::isfinite(sample) || sample < 0.0f) {
-                g_set_error_literal(error,
-                                    G_IO_ERROR,
-                                    G_IO_ERROR_INVALID_DATA,
-                                    "SET_AUDIO_SAMPLES contains an invalid sample");
-                return FALSE;
-            }
-            g_variant_builder_add(&builder, "d", static_cast<double>(sample));
-        }
-        g_autoptr(GVariant) samples =
-            g_variant_ref_sink(g_variant_builder_end(&builder));
+        gfloat samples[VIVID_RENDERER_MAX_AUDIO_SAMPLES];
+        const guint32 count =
+            vivid_renderer_worker_common_read_audio_samples(packet, samples, error);
+        if (count == 0)
+            return FALSE;
         g_mutex_lock(&worker->backend_lock);
-        vivid_scene_producer_set_audio_samples(worker->producer, samples);
+        vivid_scene_producer_set_audio_samples_f32(worker->producer, samples, count);
         g_mutex_unlock(&worker->backend_lock);
         break;
     }
@@ -619,8 +549,6 @@ void scene_shutdown(VividRendererHost* host, gpointer backend_data)
 {
     (void)host;
     auto* worker = static_cast<SceneWorker*>(backend_data);
-    if (!worker->locks_initialized)
-        return;
     stop_frame_thread(worker);
     if (worker->producer) {
         g_mutex_lock(&worker->backend_lock);
@@ -633,6 +561,8 @@ void scene_shutdown(VividRendererHost* host, gpointer backend_data)
         vivid_renderer_worker_common_clear(&worker->common);
         worker->common_initialized = false;
     }
+    vivid_renderer_frame_pump_clear(&worker->pump);
+    g_mutex_clear(&worker->backend_lock);
 }
 
 } // namespace
@@ -649,12 +579,5 @@ int main(int argc, char** argv)
         .quiesce = scene_quiesce,
         .shutdown = scene_shutdown,
     };
-    const int result = vivid_renderer_host_run(argc, argv, &backend, &worker);
-    scene_shutdown(nullptr, &worker);
-    if (worker.locks_initialized) {
-        vivid_renderer_frame_pump_clear(&worker.pump);
-        g_mutex_clear(&worker.state_lock);
-        g_mutex_clear(&worker.backend_lock);
-    }
-    return result;
+    return vivid_renderer_host_run(argc, argv, &backend, &worker);
 }

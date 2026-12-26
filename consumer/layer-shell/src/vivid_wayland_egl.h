@@ -2,6 +2,7 @@
 #define VIVID_WAYLAND_EGL_H
 
 #include "vivid_display_protocol_ids.h"
+#include "vivid_egl_dmabuf.h"
 #include "vivid_wayland_drm.h"
 
 #include <EGL/egl.h>
@@ -16,26 +17,18 @@ struct wl_display;
 struct wl_egl_window;
 
 typedef struct {
-    int fd;
-    uint32_t stride;
-    uint32_t offset;
-} VividWaylandDmaBufPlane;
-
-typedef struct {
-    uint32_t fourcc;
-    uint64_t modifier;
-    int32_t width;
-    int32_t height;
-    uint32_t n_planes;
-    VividWaylandDmaBufPlane planes[VIVID_DISPLAY_DMABUF_MAX_PLANES];
-} VividWaylandDmaBufImport;
-
-typedef struct {
     double x;
     double y;
     double w;
     double h;
 } VividWaylandRect;
+
+typedef struct {
+    VividWaylandRect source;
+    VividWaylandRect dest;
+    uint32_t transform;
+    float clear_color[4];
+} VividWaylandLayout;
 
 typedef struct {
     EGLDisplay display;
@@ -56,9 +49,7 @@ typedef struct {
     bool native_fence_export_logged;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_texture;
     GLuint program;
-    GLint loc_pos;
-    GLint loc_uv;
-    GLint loc_tex;
+    GLuint external_program;
     bool ready;
     VividWaylandGpuIdentity identity;
 } VividWaylandEgl;
@@ -72,12 +63,9 @@ void vivid_wayland_egl_disable_compositor_swap_throttle(VividWaylandEgl* egl,
                                                         EGLSurface surface);
 struct json_object* vivid_wayland_egl_build_dmabuf_caps(VividWaylandEgl* egl);
 bool vivid_wayland_egl_wait_acquire(VividWaylandEgl* egl, int* sync_fd, const char* context);
-EGLImageKHR vivid_wayland_egl_import_image(VividWaylandEgl* egl,
-                                           const VividWaylandDmaBufImport* import,
-                                           char* error,
-                                           size_t error_size);
 GLuint vivid_wayland_egl_create_texture(VividWaylandEgl* egl,
                                         EGLImageKHR image,
+                                        GLenum* texture_target,
                                         char* error,
                                         size_t error_size);
 void vivid_wayland_egl_destroy_image(VividWaylandEgl* egl, EGLImageKHR* image);
@@ -89,13 +77,12 @@ void vivid_wayland_egl_destroy_image(VividWaylandEgl* egl, EGLImageKHR* image);
  */
 bool vivid_wayland_egl_draw_frame(VividWaylandEgl* egl,
                                   GLuint texture,
+                                  GLenum texture_target,
                                   int surface_w,
                                   int surface_h,
                                   int buffer_w,
                                   int buffer_h,
-                                  const VividWaylandRect* source,
-                                  const VividWaylandRect* dest,
-                                  const float clear_color[4]);
+                                  const VividWaylandLayout* layout);
 /*
  * Inserts a fence after everything queued on the current context and exports
  * it as a sync_file. Returns the fd (caller closes it) or -1 when native fence

@@ -32,15 +32,16 @@ typedef struct
 {
     guint16 opcode;
     guint64 request_id;
-    guint8* payload;
     size_t payload_length;
     gint fds[VIVID_RENDERER_MAX_FDS_PER_MESSAGE];
     size_t n_fds;
+    guint8 payload[];
 } VividRendererHostEvent;
 
 struct _VividRendererHost
 {
     gint ipc_fd;
+    VividRendererPacket incoming;
     gint wake_fd;
     gchar* renderer_id;
     guint64 instance_id;
@@ -106,7 +107,6 @@ host_event_free(VividRendererHostEvent* event)
     if (!event)
         return;
     vivid_renderer_transport_close_fds(event->fds, event->n_fds);
-    g_free(event->payload);
     g_free(event);
 }
 
@@ -148,6 +148,9 @@ validate_event_for_current_transaction(VividRendererHost* host,
                 host->phase == VIVID_RENDERER_HOST_WAIT_NEGOTIATION) &&
             request_id == host->negotiate_request_id;
     case VIVID_RENDERER_MSG_FRAME_READY:
+        if (host->phase == VIVID_RENDERER_HOST_QUIESCING)
+            return TRUE;
+        G_GNUC_FALLTHROUGH;
     case VIVID_RENDERER_MSG_STATE_CHANGED:
         return host->phase == VIVID_RENDERER_HOST_BACKEND_INIT ||
             host->phase == VIVID_RENDERER_HOST_WAIT_NEGOTIATION ||
@@ -183,14 +186,15 @@ create_event(VividRendererHost* host,
         return FALSE;
     }
 
-    VividRendererHostEvent* event = g_new0(VividRendererHostEvent, 1);
+    /* The generated contract bounds payload_length. Keep the queued copy
+     * with its metadata and count only the fds we have actually acquired. */
+    VividRendererHostEvent* event = g_malloc(sizeof(*event) + payload_length);
     event->opcode = opcode;
     event->request_id = request_id;
     event->payload_length = payload_length;
-    event->payload = payload_length == 0 ? NULL : g_memdup2(payload, payload_length);
-    event->n_fds = n_fds;
-    for (size_t i = 0; i < VIVID_RENDERER_MAX_FDS_PER_MESSAGE; i++)
-        event->fds[i] = -1;
+    if (payload_length)
+        memcpy(event->payload, payload, payload_length);
+    event->n_fds = 0;
     for (size_t i = 0; i < n_fds; i++) {
         event->fds[i] = fcntl(fds[i], F_DUPFD_CLOEXEC, 3);
         if (event->fds[i] < 0) {
@@ -203,6 +207,7 @@ create_event(VividRendererHost* host,
                         g_strerror(saved_errno));
             return FALSE;
         }
+        event->n_fds++;
     }
     *out_event = event;
     return TRUE;
@@ -288,6 +293,12 @@ note_sent_event(VividRendererHost* host, const VividRendererHostEvent* event)
         break;
     case VIVID_RENDERER_MSG_QUIESCED:
         host_transition(host, VIVID_RENDERER_HOST_QUIESCED);
+        break;
+    case VIVID_RENDERER_MSG_ERROR:
+        /* Only the IPC thread owns the run loop, including when a loader
+         * thread publishes an error while the socket is backpressured. */
+        host->stop_after_flush = TRUE;
+        host->exit_code = 1;
         break;
     default:
         break;
@@ -440,16 +451,14 @@ vivid_renderer_host_parse_init(const VividRendererPacket* packet,
     return cursor == packet->payload + packet->payload_length;
 }
 
-static gboolean
-enqueue_error(VividRendererHost* host,
-              guint64 request_id,
-              VividRendererErrorCode error_code,
-              VividRendererLifecycleStage stage,
-              const gchar* diagnostic)
+static void
+enqueue_error_locked(VividRendererHost* host,
+                     guint64 request_id,
+                     VividRendererErrorCode error_code,
+                     VividRendererLifecycleStage stage,
+                     const gchar* diagnostic)
 {
-    g_mutex_lock(&host->publish_lock);
     host->accepting_backend_events = FALSE;
-    g_mutex_unlock(&host->publish_lock);
     const gchar* text = diagnostic && *diagnostic ? diagnostic : "renderer host error";
     const gsize text_length = MIN(strlen(text), VIVID_RENDERER_MAX_DIAGNOSTIC_BYTES);
     const gsize payload_length = VIVID_RENDERER_ERROR_FIXED_BYTES + text_length;
@@ -473,12 +482,31 @@ enqueue_error(VividRendererHost* host,
                       0,
                       &event,
                       NULL)) {
-        return FALSE;
+        return;
     }
     enqueue_internal_event(host, event);
-    host->stop_after_flush = TRUE;
-    host->exit_code = 1;
-    return TRUE;
+}
+
+static void
+enqueue_error(VividRendererHost* host,
+              guint64 request_id,
+              VividRendererErrorCode code,
+              VividRendererLifecycleStage stage,
+              const gchar* diagnostic)
+{
+    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&host->publish_lock);
+    enqueue_error_locked(host, request_id, code, stage, diagnostic);
+}
+
+void
+vivid_renderer_host_report_error(VividRendererHost* host,
+                                 VividRendererErrorCode code,
+                                 VividRendererLifecycleStage stage,
+                                 const gchar* diagnostic)
+{
+    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&host->publish_lock);
+    if (host->accepting_backend_events)
+        enqueue_error_locked(host, 0, code, stage, diagnostic);
 }
 
 static gboolean
@@ -535,8 +563,7 @@ handle_init(VividRendererHost* host, const VividRendererPacket* packet)
     g_mutex_unlock(&host->publish_lock);
     host_transition(host, VIVID_RENDERER_HOST_BACKEND_INIT);
     g_autoptr(GError) error = NULL;
-    if (!host->backend->initialize ||
-        !host->backend->initialize(host,
+    if (!host->backend->initialize(host,
                                    &init,
                                    packet->header.request_id,
                                    host->backend_data,
@@ -586,10 +613,13 @@ handle_quiesce(VividRendererHost* host, const VividRendererPacket* packet)
         return FALSE;
     }
     host_transition(host, VIVID_RENDERER_HOST_QUIESCING);
-    g_mutex_lock(&host->publish_lock);
-    host->accepting_backend_events = FALSE;
-    g_mutex_unlock(&host->publish_lock);
 
+    /*
+     * The relay can already own a frame and its next release point when
+     * QUIESCE arrives. Let it finish publishing while the backend joins
+     * the thread. Closing publication first would leave a gap in the
+     * daemon's timeline. QUIESCED follows the last queued frame.
+     */
     g_autoptr(GError) error = NULL;
     if (!host->backend->quiesce ||
         !host->backend->quiesce(host, host->backend_data, &error)) {
@@ -600,6 +630,9 @@ handle_quiesce(VividRendererHost* host, const VividRendererPacket* packet)
                       error ? error->message : "renderer backend failed to quiesce");
         return TRUE;
     }
+    g_mutex_lock(&host->publish_lock);
+    host->accepting_backend_events = FALSE;
+    g_mutex_unlock(&host->publish_lock);
     host->quiesce_request_id = packet->header.request_id;
     host->quiesce_reply_pending = TRUE;
     return TRUE;
@@ -612,9 +645,6 @@ handle_shutdown(VividRendererHost* host, const VividRendererPacket* packet)
     if (host->phase != VIVID_RENDERER_HOST_QUIESCED)
         return FALSE;
     host_transition(host, VIVID_RENDERER_HOST_SHUTDOWN);
-    if (host->backend->shutdown)
-        host->backend->shutdown(host, host->backend_data);
-    host_transition(host, VIVID_RENDERER_HOST_EXIT);
     host->exit_code = 0;
     return TRUE;
 }
@@ -651,6 +681,16 @@ handle_command(VividRendererHost* host, const VividRendererPacket* packet)
         return handle_negotiate(host, packet);
     case VIVID_RENDERER_MSG_QUIESCE:
         return handle_quiesce(host, packet);
+    case VIVID_RENDERER_MSG_RESUME:
+        if (host->phase != VIVID_RENDERER_HOST_QUIESCED)
+            return FALSE;
+        /* The daemon has retired every consumer of the previous pool.
+         * Runtime state is replayed before the next NEGOTIATE_BUFFERS. */
+        host_transition(host, VIVID_RENDERER_HOST_WAIT_NEGOTIATION);
+        g_mutex_lock(&host->publish_lock);
+        host->accepting_backend_events = TRUE;
+        g_mutex_unlock(&host->publish_lock);
+        return TRUE;
     case VIVID_RENDERER_MSG_SHUTDOWN:
         return handle_shutdown(host, packet);
     case VIVID_RENDERER_MSG_SET_RUNTIME:
@@ -669,22 +709,17 @@ handle_command(VividRendererHost* host, const VividRendererPacket* packet)
 static gboolean
 drain_commands(VividRendererHost* host)
 {
+    VividRendererPacket* packet = &host->incoming;
     for (;;) {
-        VividRendererPacket packet;
-        vivid_renderer_packet_init(&packet);
         const gint result = vivid_renderer_transport_receive(
             host->ipc_fd,
             host->instance_id,
             VIVID_RENDERER_DIRECTION_DAEMON_TO_WORKER,
-            &packet);
-        if (result == VIVID_RENDERER_TRANSPORT_WOULD_BLOCK) {
-            vivid_renderer_packet_clear(&packet);
+            packet);
+        if (result == VIVID_RENDERER_TRANSPORT_WOULD_BLOCK)
             return TRUE;
-        }
-        if (result == VIVID_RENDERER_TRANSPORT_EOF) {
-            vivid_renderer_packet_clear(&packet);
+        if (result == VIVID_RENDERER_TRANSPORT_EOF)
             return FALSE;
-        }
         if (result < 0) {
             g_warning("VividRendererHost: renderer=%s instance=%" G_GUINT64_FORMAT
                       " phase=%s receive failed: %s",
@@ -692,17 +727,15 @@ drain_commands(VividRendererHost* host)
                       host->instance_id,
                       host_phase_name(host->phase),
                       g_strerror(-result));
-            vivid_renderer_packet_clear(&packet);
             return FALSE;
         }
-        const guint16 opcode = packet.header.opcode;
-        if (!handle_command(host, &packet)) {
+        const guint16 opcode = packet->header.opcode;
+        if (!handle_command(host, packet)) {
             enqueue_error(host,
-                          packet.header.request_id,
+                          packet->header.request_id,
                           VIVID_RENDERER_ERROR_PROTOCOL,
                           VIVID_RENDERER_STAGE_HANDSHAKE,
                           "daemon command violates the worker lifecycle state");
-            vivid_renderer_packet_clear(&packet);
             g_warning("VividRendererHost: renderer=%s instance=%" G_GUINT64_FORMAT
                       " rejected opcode=0x%04x phase=%s",
                       host->renderer_id,
@@ -711,8 +744,7 @@ drain_commands(VividRendererHost* host)
                       host_phase_name(host->phase));
             return TRUE;
         }
-        vivid_renderer_packet_clear(&packet);
-        if (host->phase == VIVID_RENDERER_HOST_EXIT)
+        if (host->phase == VIVID_RENDERER_HOST_SHUTDOWN)
             return TRUE;
     }
 }
@@ -720,8 +752,10 @@ drain_commands(VividRendererHost* host)
 static void
 drain_wake_fd(VividRendererHost* host)
 {
+    /* A non-semaphore eventfd returns and clears the accumulated counter
+     * in one read. Later writes remain visible to the next poll. */
     guint64 value = 0;
-    while (read(host->wake_fd, &value, sizeof(value)) > 0) {
+    while (read(host->wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {
     }
 }
 
@@ -733,8 +767,6 @@ enqueue_quiesced_if_ready(VividRendererHost* host)
     VividRendererHostEvent* event = g_new0(VividRendererHostEvent, 1);
     event->opcode = VIVID_RENDERER_MSG_QUIESCED;
     event->request_id = host->quiesce_request_id;
-    for (size_t i = 0; i < VIVID_RENDERER_MAX_FDS_PER_MESSAGE; i++)
-        event->fds[i] = -1;
     if (!vivid_renderer_fd_count_valid(event->opcode, NULL, 0, 0)) {
         host_event_free(event);
         return FALSE;
@@ -767,7 +799,7 @@ finish_init_if_ready(VividRendererHost* host)
 static gint
 run_host_loop(VividRendererHost* host)
 {
-    while (host->phase != VIVID_RENDERER_HOST_EXIT) {
+    while (host->phase != VIVID_RENDERER_HOST_SHUTDOWN) {
         const gint flush_result = flush_events(host);
         if (flush_result < 0) {
             g_warning("VividRendererHost: renderer=%s instance=%" G_GUINT64_FORMAT
@@ -809,7 +841,7 @@ run_host_loop(VividRendererHost* host)
         if ((poll_fds[0].revents & POLLIN) != 0 && !drain_commands(host))
             return 1;
         if ((poll_fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
-            return host->phase == VIVID_RENDERER_HOST_EXIT ? host->exit_code : 1;
+            return host->phase == VIVID_RENDERER_HOST_SHUTDOWN ? host->exit_code : 1;
     }
     return host->exit_code;
 }
@@ -843,7 +875,7 @@ vivid_renderer_host_run(gint argc,
                         const VividRendererHostBackend* backend,
                         gpointer backend_data)
 {
-    if (!backend || !backend->renderer_id || !*backend->renderer_id ||
+    if (!backend || !backend->initialize || !backend->renderer_id || !*backend->renderer_id ||
         backend->kind < VIVID_RENDERER_KIND_SCENE ||
         backend->kind > VIVID_RENDERER_KIND_VIDEO) {
         g_printerr("VividRendererHost: invalid compiled backend descriptor\n");
@@ -871,6 +903,7 @@ vivid_renderer_host_run(gint argc,
     VividRendererHost host;
     memset(&host, 0, sizeof(host));
     host.ipc_fd = ipc_fd;
+    vivid_renderer_packet_init(&host.incoming);
     host.wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     host.renderer_id = g_strdup(renderer_id);
     host.instance_id = instance_id;
@@ -907,6 +940,19 @@ vivid_renderer_host_run(gint argc,
     g_mutex_lock(&host.publish_lock);
     host.accepting_backend_events = FALSE;
     g_mutex_unlock(&host.publish_lock);
+    /*
+     * A validated INIT records its nonzero request ID before entering the
+     * backend, including when initialization subsequently fails. On EOF a
+     * relay can still be publishing. Join it while the host, its queue and
+     * the lock used to reject late events are all alive.
+     */
+    if (host.init_request_id != 0) {
+        host_transition(&host, VIVID_RENDERER_HOST_SHUTDOWN);
+        if (backend->shutdown)
+            backend->shutdown(&host, backend_data);
+        host_transition(&host, VIVID_RENDERER_HOST_EXIT);
+    }
+    vivid_renderer_packet_clear(&host.incoming);
     host_event_free(host.pending_send);
     VividRendererHostEvent* queued = NULL;
     while ((queued = g_async_queue_try_pop(host.events)) != NULL)

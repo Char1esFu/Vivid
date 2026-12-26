@@ -7,7 +7,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <math.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -41,7 +40,7 @@ struct _VividProducerRenderer
     gchar* resource_path;
     gchar* user_properties_json;
     gchar* media_state_json;
-    GVariant* audio_samples;
+    VividProducerAudioSamples audio_samples;
     gchar* render_device;
     VividProjectKind project_kind;
     const VividRendererDescriptor* descriptor;
@@ -59,7 +58,7 @@ struct _VividProducerRenderer
     gboolean playback_stopped;
     guint32 target_width;
     guint32 target_height;
-    gdouble target_scale;
+    gfloat target_scale;
 
     gchar* desired_identity_hash;
     gchar* startup_error;
@@ -68,12 +67,8 @@ struct _VividProducerRenderer
     gboolean process_was_active;
     gboolean process_pool_published;
     gboolean process_stop_requested;
-    gboolean negotiation_sent;
-    guint32 negotiated_fourcc;
-    guint64 negotiated_modifier;
-    guint32 negotiated_plane_count;
-    guint32 negotiated_memory_source;
-    guint32 negotiated_pool_size;
+    guint32 process_width;
+    guint32 process_height;
 
     guint64 last_published_release_point;
     guint64 last_signaled_release_point;
@@ -86,6 +81,8 @@ struct _VividProducerRenderer
 static void renderer_reconcile(VividProducerRenderer* renderer,
                                const gchar* reason);
 static void renderer_send_runtime_state(VividProducerRenderer* renderer);
+static void renderer_send_settings(VividProducerRenderer* renderer);
+static void renderer_send_playback(VividProducerRenderer* renderer);
 
 static void
 renderer_notify_progress(VividProducerRenderer* renderer)
@@ -121,16 +118,6 @@ default_media_state_json(void)
            "\"secondaryColor\":[1,1,1],\"tertiaryColor\":[1,1,1],"
            "\"textColor\":[1,1,1],\"highContrastColor\":[1,1,1],"
            "\"thumbnailPath\":\"\"}";
-}
-
-static GVariant*
-new_silent_audio_samples(void)
-{
-    GVariantBuilder builder;
-    g_variant_builder_init(&builder, G_VARIANT_TYPE("ad"));
-    for (guint32 i = 0; i < VIVID_RENDERER_MAX_AUDIO_SAMPLES; i++)
-        g_variant_builder_add(&builder, "d", 0.0);
-    return g_variant_ref_sink(g_variant_builder_end(&builder));
 }
 
 static gboolean
@@ -361,6 +348,16 @@ settings_json(VividProducerRenderer* renderer,
     return g_steal_pointer(&json);
 }
 
+/* Videos and authored scenes render directly in physical pixels. Only web
+ * content needs the desktop scale to derive its logical viewport. Keep the
+ * latest output scale even while playing a video so switching to a page
+ * initializes it at the current density. */
+static gfloat
+renderer_init_scale(const VividProducerRenderer* renderer)
+{
+    return renderer->project_kind == VIVID_PROJECT_WEB ? renderer->target_scale : 1.0f;
+}
+
 static gchar*
 renderer_build_identity_hash(VividProducerRenderer* renderer)
 {
@@ -379,14 +376,11 @@ renderer_build_identity_hash(VividProducerRenderer* renderer)
                       renderer->resolved_gpu.uuid,
                       sizeof(renderer->resolved_gpu.uuid));
     g_checksum_update(checksum,
-                      (const guchar*)&renderer->target_width,
-                      sizeof(renderer->target_width));
-    g_checksum_update(checksum,
-                      (const guchar*)&renderer->target_height,
-                      sizeof(renderer->target_height));
-    g_checksum_update(checksum,
-                      (const guchar*)&renderer->target_scale,
-                      sizeof(renderer->target_scale));
+                      renderer->resolved_gpu.driver_uuid,
+                      sizeof(renderer->resolved_gpu.driver_uuid));
+    /* Physical dimensions can change during buffer negotiation. */
+    const gfloat scale = renderer_init_scale(renderer);
+    g_checksum_update(checksum, (const guchar*)&scale, sizeof(scale));
     HASH_TEXT(vivid_renderer_descriptor_identity_defaults_json(
         renderer->descriptor));
 #undef HASH_TEXT
@@ -399,6 +393,21 @@ renderer_should_run(const VividProducerRenderer* renderer)
     return renderer && renderer->descriptor && renderer->resource_path &&
         renderer->resolved_gpu_valid && renderer->target_width != 0 &&
         renderer->target_height != 0 && !renderer->playback_stopped;
+}
+
+static gboolean
+renderer_matches_process(const VividProducerRenderer* renderer)
+{
+    return renderer->process && renderer->desired_identity_hash &&
+        g_strcmp0(vivid_renderer_process_identity_hash(renderer->process),
+                  renderer->desired_identity_hash) == 0;
+}
+
+static gboolean
+renderer_extent_changed(const VividProducerRenderer* renderer)
+{
+    return renderer->process_width != renderer->target_width ||
+        renderer->process_height != renderer->target_height;
 }
 
 static guint8*
@@ -427,7 +436,7 @@ build_init_payload(VividProducerRenderer* renderer, gsize* out_length)
     vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_INIT_HEIGHT_OFFSET,
                                   renderer->target_height);
     vivid_renderer_wire_write_f32(payload + VIVID_RENDERER_INIT_SCALE_OFFSET,
-                                  (gfloat)renderer->target_scale);
+                                  renderer_init_scale(renderer));
     vivid_renderer_wire_write_f32(payload + VIVID_RENDERER_INIT_FPS_OFFSET,
                                   (gfloat)renderer->fps);
     guint32 playback_flags = renderer->playback_paused
@@ -497,6 +506,9 @@ renderer_process_state_changed(VividRendererProcess* process,
             vivid_renderer_process_terminate(process, error->message);
         }
     } else if (new_state == VIVID_RENDERER_PROCESS_NEGOTIATING) {
+        renderer->process_width = renderer->target_width;
+        renderer->process_height = renderer->target_height;
+        renderer->process_pool_published = FALSE;
         renderer_send_runtime_state(renderer);
     } else if (new_state == VIVID_RENDERER_PROCESS_ACTIVE) {
         renderer->process_was_active = TRUE;
@@ -603,12 +615,8 @@ renderer_process_reaped(VividRendererProcess* process,
 static void
 renderer_reset_process_contract(VividProducerRenderer* renderer)
 {
-    renderer->negotiation_sent = FALSE;
-    renderer->negotiated_fourcc = 0;
-    renderer->negotiated_modifier = 0;
-    renderer->negotiated_plane_count = 0;
-    renderer->negotiated_memory_source = 0;
-    renderer->negotiated_pool_size = 0;
+    renderer->process_width = renderer->target_width;
+    renderer->process_height = renderer->target_height;
     renderer->process_was_active = FALSE;
     renderer->process_pool_published = FALSE;
     renderer->process_stop_requested = FALSE;
@@ -630,6 +638,7 @@ renderer_spawn(VividProducerRenderer* renderer)
     VividRendererProcess* process = vivid_renderer_manager_spawn(
         renderer->manager,
         renderer->descriptor,
+        renderer->resolved_gpu.vendor_id,
         renderer->route_id,
         renderer->desired_identity_hash,
         &error);
@@ -650,13 +659,9 @@ renderer_spawn(VividProducerRenderer* renderer)
 static void
 renderer_reconcile(VividProducerRenderer* renderer, const gchar* reason)
 {
-    g_autofree gchar* next_hash = renderer_build_identity_hash(renderer);
     const gboolean should_run = renderer_should_run(renderer);
-    const gboolean same_identity = renderer->process && next_hash &&
-        g_strcmp0(vivid_renderer_process_identity_hash(renderer->process),
-                  next_hash) == 0;
     g_free(renderer->desired_identity_hash);
-    renderer->desired_identity_hash = g_steal_pointer(&next_hash);
+    renderer->desired_identity_hash = renderer_build_identity_hash(renderer);
 
     if (!renderer->process) {
         if (should_run && !renderer->startup_error)
@@ -665,7 +670,7 @@ renderer_reconcile(VividProducerRenderer* renderer, const gchar* reason)
     }
     const VividRendererProcessState state =
         vivid_renderer_process_state(renderer->process);
-    if (same_identity && should_run &&
+    if (should_run && renderer_matches_process(renderer) && !renderer_extent_changed(renderer) &&
         state != VIVID_RENDERER_PROCESS_FAILED &&
         state != VIVID_RENDERER_PROCESS_CRASHED &&
         state != VIVID_RENDERER_PROCESS_EXITED) {
@@ -713,7 +718,7 @@ renderer_reconcile(VividProducerRenderer* renderer, const gchar* reason)
 static VividProducerRenderer*
 renderer_new_internal(const VividRendererRegistry* registry,
                       const gchar* route_id,
-                      const VividGpuDeviceList* gpu_devices)
+                      const VividProducerRenderer* root)
 {
     g_return_val_if_fail(registry != NULL, NULL);
     g_return_val_if_fail(route_id != NULL && *route_id != '\0', NULL);
@@ -724,8 +729,11 @@ renderer_new_internal(const VividRendererRegistry* registry,
     renderer->render_device = g_strdup("auto");
     renderer->project_path = g_strdup("");
     renderer->user_properties_json = g_strdup("{}");
-    renderer->media_state_json = g_strdup(default_media_state_json());
-    renderer->audio_samples = new_silent_audio_samples();
+    /* A monitor may appear after the last media notification. Start with
+     * the desktop's current state even if the track never changes again. */
+    renderer->media_state_json = g_strdup(root ? root->media_state_json : default_media_state_json());
+    if (root)
+        renderer->audio_samples = root->audio_samples;
     renderer->volume = 50;
     renderer->content_fit = 1;
     renderer->fps = 30;
@@ -740,9 +748,9 @@ renderer_new_internal(const VividRendererRegistry* registry,
     renderer->completed_release_points =
         g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
     g_mutex_init(&renderer->release_lock);
-    if (gpu_devices)
-        renderer->gpu_devices = *gpu_devices;
-    else if (!vivid_gpu_devices_enumerate(&renderer->gpu_devices))
+    if (root)
+        renderer->gpu_devices = root->gpu_devices;
+    else if (!vivid_gpu_devices_query(&renderer->gpu_devices, NULL, VIVID_GPU_QUERY_DISPLAY_NAMES))
         g_warning("VividProducerRenderer: GPU enumeration failed for route=%s",
                   route_id);
     renderer_resolve_gpu(renderer);
@@ -774,12 +782,10 @@ vivid_producer_renderer_new(const VividRendererRegistry* registry,
 }
 
 VividProducerRenderer*
-vivid_producer_renderer_new_from_gpu_devices(
-    const VividRendererRegistry* registry,
-    const gchar* route_id,
-    const VividGpuDeviceList* gpu_devices)
+vivid_producer_renderer_new_for_output(const VividProducerRenderer* root,
+                                       const gchar* route_id)
 {
-    return renderer_new_internal(registry, route_id, gpu_devices);
+    return renderer_new_internal(root->registry, route_id, root);
 }
 
 VividProducerRenderer*
@@ -802,7 +808,6 @@ vivid_producer_renderer_free(VividProducerRenderer* renderer)
     g_clear_pointer(&renderer->manager, vivid_renderer_manager_free);
     g_clear_pointer(&renderer->completed_release_points, g_hash_table_unref);
     g_mutex_clear(&renderer->release_lock);
-    g_clear_pointer(&renderer->audio_samples, g_variant_unref);
     g_free(renderer->desired_identity_hash);
     g_free(renderer->startup_error);
     g_free(renderer->render_device);
@@ -812,6 +817,14 @@ vivid_producer_renderer_free(VividProducerRenderer* renderer)
     g_free(renderer->project_path);
     g_free(renderer->route_id);
     g_free(renderer);
+}
+
+static gboolean
+update_setting(gint* setting, gint value)
+{
+    const gboolean changed = *setting != value;
+    *setting = value;
+    return changed;
 }
 
 void
@@ -833,18 +846,39 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
         g_strcmp0(renderer->project_path, next_project) != 0 ||
         g_strcmp0(renderer->render_device, next_render_device) != 0;
 
-    renderer->muted = config->mute;
-    renderer->volume = CLAMP(config->volume, 0, 100);
-    renderer->content_fit = CLAMP(config->content_fit, 1, 3);
-    renderer->fps = CLAMP(config->scene_fps, 5, 240);
-    renderer->gfx_reflections = config->gfx_reflections;
-    renderer->gfx_volumetrics = CLAMP(config->gfx_volumetrics, 0, 4);
-    renderer->gfx_shadows = CLAMP(config->gfx_shadows, 0, 4);
-    renderer->gfx_postprocessing = CLAMP(config->gfx_postprocessing, 0, 3);
-    renderer->gfx_antialiasing = CLAMP(config->gfx_antialiasing, 0, 3);
-    renderer->gfx_texture_resolution = CLAMP(config->gfx_texture_resolution, 0, 2);
-    g_free(renderer->user_properties_json);
-    renderer->user_properties_json = g_strdup(next_properties);
+    gboolean playback_changed = update_setting(&renderer->muted, config->mute);
+    playback_changed |= update_setting(&renderer->volume, CLAMP(config->volume, 0, 100));
+    gboolean settings_changed = update_setting(&renderer->content_fit, CLAMP(config->content_fit, 1, 3));
+    settings_changed |= update_setting(&renderer->fps, CLAMP(config->scene_fps, 5, 240));
+    settings_changed |= update_setting(&renderer->gfx_reflections, config->gfx_reflections);
+    settings_changed |=
+        update_setting(&renderer->gfx_volumetrics, CLAMP(config->gfx_volumetrics, 0, 4));
+    settings_changed |= update_setting(&renderer->gfx_shadows, CLAMP(config->gfx_shadows, 0, 4));
+    settings_changed |=
+        update_setting(&renderer->gfx_postprocessing, CLAMP(config->gfx_postprocessing, 0, 3));
+    settings_changed |=
+        update_setting(&renderer->gfx_antialiasing, CLAMP(config->gfx_antialiasing, 0, 3));
+    settings_changed |=
+        update_setting(&renderer->gfx_texture_resolution, CLAMP(config->gfx_texture_resolution, 0, 2));
+    if (g_strcmp0(renderer->user_properties_json, next_properties) != 0) {
+        g_free(renderer->user_properties_json);
+        renderer->user_properties_json = g_strdup(next_properties);
+        settings_changed = TRUE;
+    }
+
+    /* A running worker already has its media state and audio samples. Send
+     * only the changed controls. Negotiation replays the full state if an
+     * update arrives while a worker is starting or replacing its pool. */
+    if (!identity_input_changed && renderer->process) {
+        if (renderer_should_run(renderer) && !renderer->waiting_for_unbind) {
+            if (settings_changed)
+                renderer_send_settings(renderer);
+            if (playback_changed)
+                renderer_send_playback(renderer);
+        }
+        return;
+    }
+
     if (identity_input_changed) {
         g_clear_pointer(&renderer->startup_error, g_free);
         g_free(renderer->project_path);
@@ -876,23 +910,24 @@ vivid_producer_renderer_apply_config(VividProducerRenderer* renderer,
                        identity_input_changed ? "identity-config" : "runtime-config");
 }
 
-void
+gboolean
 vivid_producer_renderer_set_target_extent(VividProducerRenderer* renderer,
                                           guint32 width,
                                           guint32 height,
                                           gdouble scale)
 {
     if (!renderer)
-        return;
-    scale = MAX(scale, 1.0);
+        return FALSE;
+    const gfloat previous_scale = renderer_init_scale(renderer);
+    renderer->target_scale = (gfloat)MAX(scale, 1.0);
     if (renderer->target_width == width && renderer->target_height == height &&
-        fabs(renderer->target_scale - scale) < 0.0001)
-        return;
+        previous_scale == renderer_init_scale(renderer))
+        return FALSE;
     g_clear_pointer(&renderer->startup_error, g_free);
     renderer->target_width = width;
     renderer->target_height = height;
-    renderer->target_scale = scale;
     renderer_reconcile(renderer, "target-extent");
+    return TRUE;
 }
 
 static void
@@ -952,26 +987,21 @@ renderer_send_audio(VividProducerRenderer* renderer)
         !vivid_renderer_descriptor_supports_event(renderer->descriptor,
                                                   "audio-samples"))
         return;
-    const gsize count = MIN(g_variant_n_children(renderer->audio_samples),
-                            (gsize)VIVID_RENDERER_MAX_AUDIO_SAMPLES);
-    const gsize payload_length = VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES +
-        count * sizeof(float);
-    g_autofree guint8* payload = g_malloc0(payload_length);
-    vivid_renderer_wire_write_u32(
-        payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_COUNT_OFFSET,
-        (guint32)count);
-    for (gsize i = 0; i < count; i++) {
-        gdouble sample = 0.0;
-        g_variant_get_child(renderer->audio_samples, i, "d", &sample);
+    const VividProducerAudioSamples* samples = &renderer->audio_samples;
+    guint8 payload[VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES + sizeof(samples->values)];
+    vivid_renderer_wire_write_u32(payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_COUNT_OFFSET,
+                                  G_N_ELEMENTS(samples->values));
+    vivid_renderer_wire_write_u64(payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_TIME_USEC_OFFSET,
+                                  samples->time_usec);
+    for (gsize i = 0; i < G_N_ELEMENTS(samples->values); i++) {
         vivid_renderer_wire_write_f32(
-            payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES +
-                i * sizeof(float),
-            (gfloat)MAX(sample, 0.0));
+            payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES + i * sizeof(float),
+            samples->values[i]);
     }
     (void)vivid_renderer_process_send_runtime(renderer->process,
                                               VIVID_RENDERER_MSG_SET_AUDIO_SAMPLES,
                                               payload,
-                                              payload_length,
+                                              sizeof(payload),
                                               NULL,
                                               NULL);
 }
@@ -993,6 +1023,17 @@ renderer_send_media_state(VividProducerRenderer* renderer)
 }
 
 static void
+renderer_send_settings(VividProducerRenderer* renderer)
+{
+    g_autofree gchar* json = settings_json(renderer, FALSE, TRUE);
+    renderer_send_json_command(renderer,
+                               VIVID_RENDERER_MSG_SET_RUNTIME,
+                               json,
+                               VIVID_RENDERER_SET_RUNTIME_FIXED_BYTES,
+                               VIVID_RENDERER_SET_RUNTIME_SETTINGS_JSON_LENGTH_OFFSET);
+}
+
+static void
 renderer_send_runtime_state(VividProducerRenderer* renderer)
 {
     if (!renderer->process)
@@ -1003,12 +1044,7 @@ renderer_send_runtime_state(VividProducerRenderer* renderer)
         state != VIVID_RENDERER_PROCESS_WAIT_FIRST_FRAME &&
         state != VIVID_RENDERER_PROCESS_ACTIVE)
         return;
-    g_autofree gchar* json = settings_json(renderer, FALSE, TRUE);
-    renderer_send_json_command(renderer,
-                               VIVID_RENDERER_MSG_SET_RUNTIME,
-                               json,
-                               VIVID_RENDERER_SET_RUNTIME_FIXED_BYTES,
-                               VIVID_RENDERER_SET_RUNTIME_SETTINGS_JSON_LENGTH_OFFSET);
+    renderer_send_settings(renderer);
     renderer_send_playback(renderer);
     renderer_send_media_state(renderer);
     renderer_send_audio(renderer);
@@ -1055,14 +1091,9 @@ vivid_producer_renderer_set_media_state_json(VividProducerRenderer* renderer,
 
 void
 vivid_producer_renderer_set_audio_samples(VividProducerRenderer* renderer,
-                                          GVariant* audio_samples)
+                                          const VividProducerAudioSamples* samples)
 {
-    if (!renderer)
-        return;
-    g_clear_pointer(&renderer->audio_samples, g_variant_unref);
-    renderer->audio_samples = audio_samples
-        ? g_variant_ref(audio_samples)
-        : new_silent_audio_samples();
+    renderer->audio_samples = *samples;
     renderer_send_audio(renderer);
 }
 
@@ -1134,10 +1165,8 @@ gboolean
 vivid_producer_renderer_is_ready_for_dmabuf_negotiation(
     VividProducerRenderer* renderer)
 {
-    if (!renderer || !renderer->process || renderer->waiting_for_unbind ||
-        !renderer->desired_identity_hash ||
-        g_strcmp0(vivid_renderer_process_identity_hash(renderer->process),
-                  renderer->desired_identity_hash) != 0) {
+    if (!renderer || renderer->waiting_for_unbind || !renderer_matches_process(renderer) ||
+        renderer_extent_changed(renderer)) {
         return FALSE;
     }
     const VividRendererProcessState state =
@@ -1255,7 +1284,7 @@ vivid_producer_renderer_prepare_dmabuf_buffers_ex(
 
     const VividRendererProcessState state =
         vivid_renderer_process_state(renderer->process);
-    if (!renderer->negotiation_sent && state == VIVID_RENDERER_PROCESS_NEGOTIATING) {
+    if (state == VIVID_RENDERER_PROCESS_NEGOTIATING) {
         guint32 fourcc = request && request->n_allowed_fourccs != 0
             ? request->allowed_fourccs[0]
             : caps->caps[0].fourcc;
@@ -1313,12 +1342,6 @@ vivid_producer_renderer_prepare_dmabuf_buffers_ex(
                       error->message);
             return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_UNSUPPORTED;
         }
-        renderer->negotiation_sent = TRUE;
-        renderer->negotiated_fourcc = fourcc;
-        renderer->negotiated_modifier = modifier;
-        renderer->negotiated_plane_count = plane_count;
-        renderer->negotiated_memory_source = memory_source;
-        renderer->negotiated_pool_size = caps->pool_size_min;
         return VIVID_PRODUCER_RENDERER_DMABUF_PREPARE_NOT_READY;
     }
 
@@ -1441,13 +1464,9 @@ vivid_producer_renderer_requires_worker(VividProducerRenderer* renderer)
 gboolean
 vivid_producer_renderer_worker_is_active(VividProducerRenderer* renderer)
 {
-    if (!renderer || !renderer->process || renderer->waiting_for_unbind ||
-        !renderer->desired_identity_hash)
-        return FALSE;
-    return vivid_renderer_process_state(renderer->process) ==
-            VIVID_RENDERER_PROCESS_ACTIVE &&
-        g_strcmp0(vivid_renderer_process_identity_hash(renderer->process),
-                  renderer->desired_identity_hash) == 0;
+    return renderer && !renderer->waiting_for_unbind && renderer_matches_process(renderer) &&
+        !renderer_extent_changed(renderer) &&
+        vivid_renderer_process_state(renderer->process) == VIVID_RENDERER_PROCESS_ACTIVE;
 }
 
 gboolean
@@ -1490,14 +1509,6 @@ vivid_producer_renderer_request_dmabuf_frame(VividProducerRenderer* renderer,
 {
     (void)reason;
     return renderer && renderer->process && !renderer->waiting_for_unbind;
-}
-
-void
-vivid_producer_renderer_set_release_gate(VividProducerRenderer* renderer,
-                                         const VividRendererReleaseGate* gate)
-{
-    (void)renderer;
-    (void)gate;
 }
 
 gboolean
@@ -1690,18 +1701,20 @@ vivid_producer_renderer_complete_frame_release(
         g_mutex_unlock(&renderer->release_lock);
         return TRUE;
     }
-    guint64* completed = g_new(guint64, 1);
-    *completed = release_point;
-    g_hash_table_add(renderer->completed_release_points, completed);
-    guint64 next = renderer->last_signaled_release_point + 1;
-    guint64 highest = renderer->last_signaled_release_point;
-    while (g_hash_table_contains(renderer->completed_release_points, &next)) {
-        g_hash_table_remove(renderer->completed_release_points, &next);
-        highest = next++;
-    }
-    if (highest == renderer->last_signaled_release_point) {
+    /* The reaper completes frames in order. An unsent frame can finish on
+     * the producer loop ahead of it and must wait for the missing point. */
+    if (release_point != renderer->last_signaled_release_point + 1) {
+        guint64* completed = g_new(guint64, 1);
+        *completed = release_point;
+        g_hash_table_add(renderer->completed_release_points, completed);
         g_mutex_unlock(&renderer->release_lock);
         return TRUE;
+    }
+    guint64 highest = release_point;
+    if (g_hash_table_size(renderer->completed_release_points)) {
+        guint64 next = highest + 1;
+        while (g_hash_table_remove(renderer->completed_release_points, &next))
+            highest = next++;
     }
     if (!renderer_signal_point(renderer, highest, error)) {
         g_mutex_unlock(&renderer->release_lock);
@@ -1719,7 +1732,7 @@ vivid_producer_renderer_complete_unbind(VividProducerRenderer* renderer,
     if (!renderer || !renderer->waiting_for_unbind)
         return TRUE;
 
-    VividRendererProcess* process_to_shutdown = NULL;
+    VividRendererProcess* quiesced = NULL;
     g_mutex_lock(&renderer->release_lock);
     if (renderer->process && !vivid_renderer_process_is_reaped(renderer->process)) {
         const VividRendererProcessState process_state =
@@ -1770,22 +1783,23 @@ vivid_producer_renderer_complete_unbind(VividProducerRenderer* renderer,
                 vivid_renderer_process_pending_frame_count(renderer->process));
         if (vivid_renderer_process_state(renderer->process) ==
             VIVID_RENDERER_PROCESS_UNBINDING) {
-            process_to_shutdown = renderer->process;
+            quiesced = renderer->process;
         }
 
         /*
-         * request_shutdown() transitions synchronously and invokes the process
+         * finish_unbind() transitions synchronously and invokes the process
          * observer. Clear the barrier before dropping the mutex and sending the
          * command so that observer re-entry cannot attempt to acquire this lock
          * for the same completed UNBIND transaction.
          */
         renderer->waiting_for_unbind = FALSE;
         g_mutex_unlock(&renderer->release_lock);
-        if (process_to_shutdown &&
-            !vivid_renderer_process_request_shutdown(process_to_shutdown, error)) {
+        const gboolean resize = renderer_should_run(renderer) &&
+            renderer_matches_process(renderer) && renderer_extent_changed(renderer);
+        if (quiesced && !vivid_renderer_process_finish_unbind(quiesced, resize, error)) {
             g_mutex_lock(&renderer->release_lock);
-            if (renderer->process == process_to_shutdown &&
-                vivid_renderer_process_state(process_to_shutdown) ==
+            if (renderer->process == quiesced &&
+                vivid_renderer_process_state(quiesced) ==
                     VIVID_RENDERER_PROCESS_UNBINDING) {
                 renderer->waiting_for_unbind = TRUE;
             }

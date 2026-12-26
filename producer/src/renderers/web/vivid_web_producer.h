@@ -1,11 +1,9 @@
 /*
  * SPDX-License-Identifier: GPL-2.0-only
  *
- * Public C ABI of the CEF-based "web" wallpaper backend. The shape mirrors
- * vivid_scene_producer.h so the core renderer can treat scene and web as
- * peer dlopen'ed producers; web additionally consumes pointer axis events
- * (scroll) and needs an explicit process-wide CEF shutdown hook because CEF
- * can only be initialized once per process and never re-initialized.
+ * The web worker owns one CEF runtime, project and GPU. Playback, settings
+ * and buffer negotiation can change while that runtime is alive. CEF must
+ * shut down on the same thread that initialized it.
  */
 /*
  * Protocol optimization changes in this file are derived from waywallen.
@@ -16,43 +14,22 @@
 #pragma once
 
 #include "../../graphics/vivid_gpu_devices.h"
+#include "../../renderer_api/vivid_producer_buffer.h"
 #include "../../renderer_api/vivid_renderer_release_gate.h"
 
 #include <glib.h>
 
 G_BEGIN_DECLS
 
-#define VIVID_WEB_PRODUCER_MAX_PLANES 4u
-#define VIVID_WEB_PRODUCER_MAX_BUFFERS 3u
+#define VIVID_WEB_PRODUCER_MAX_PLANES VIVID_PRODUCER_MAX_PLANES
+#define VIVID_WEB_PRODUCER_MAX_BUFFERS VIVID_PRODUCER_MAX_BUFFERS
 #define VIVID_WEB_PRODUCER_DMABUF_MAX_CAPS 64u
 
 typedef struct _VividWebProducer VividWebProducer;
 
-typedef struct
-{
-    gint    fd;
-    guint32 stride;
-    guint32 offset;
-} VividWebProducerPlane;
-
-typedef struct
-{
-    guint32 index;
-    guint64 size;
-    guint32 n_planes;
-    VividWebProducerPlane planes[VIVID_WEB_PRODUCER_MAX_PLANES];
-} VividWebProducerBuffer;
-
-typedef struct
-{
-    guint32 width;
-    guint32 height;
-    guint32 fourcc;
-    guint64 modifier;
-    gboolean premultiplied;
-    guint32 n_buffers;
-    VividWebProducerBuffer buffers[VIVID_WEB_PRODUCER_MAX_BUFFERS];
-} VividWebProducerBufferSet;
+typedef VividProducerPlane VividWebProducerPlane;
+typedef VividProducerBuffer VividWebProducerBuffer;
+typedef VividProducerBufferSet VividWebProducerBufferSet;
 
 typedef enum
 {
@@ -101,6 +78,7 @@ void vivid_web_producer_set_remote_debugging_port(VividWebProducer* self,
 /*
  * project_dir may be a Wallpaper Engine web project directory (project.json
  * with type "web" / an .html entry) or a direct path to an .html file.
+ * A different project or GPU requires a new worker.
  */
 gboolean vivid_web_producer_configure(VividWebProducer* self,
                                        const gchar*       project_dir,
@@ -125,7 +103,8 @@ void vivid_web_producer_set_pointer_axis(VividWebProducer* self,
 void vivid_web_producer_set_media_state_json(VividWebProducer* self,
                                               const gchar*       media_state_json);
 void vivid_web_producer_set_audio_samples(VividWebProducer* self,
-                                           GVariant*          audio_samples);
+                                          const gfloat* samples,
+                                          guint32 count);
 void vivid_web_producer_set_release_gate(VividWebProducer*          self,
                                           const VividRendererReleaseGate* gate);
 

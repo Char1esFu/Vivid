@@ -10,7 +10,6 @@ vivid_renderer_frame_pump_init(VividRendererFramePump* pump, gboolean playing)
     pump->stopping = FALSE;
     pump->playing = !!playing;
     pump->event_pending = FALSE;
-    pump->last_dispatch_usec = 0;
 }
 
 void
@@ -55,7 +54,6 @@ vivid_renderer_frame_pump_start(VividRendererFramePump* pump)
     g_mutex_lock(&pump->lock);
     pump->stopping = FALSE;
     pump->event_pending = TRUE;
-    pump->last_dispatch_usec = 0;
     g_cond_broadcast(&pump->cond);
     g_mutex_unlock(&pump->lock);
 }
@@ -73,34 +71,28 @@ vivid_renderer_frame_pump_stop(VividRendererFramePump* pump)
 
 gboolean
 vivid_renderer_frame_pump_wait(VividRendererFramePump* pump,
-                               gint64 min_interval_usec)
+                               gint64 earliest_usec,
+                               gint64 idle_timeout_usec)
 {
     g_return_val_if_fail(pump != NULL, FALSE);
 
-    if (min_interval_usec < 0)
-        min_interval_usec = 0;
-
+    const gint64 idle_deadline = idle_timeout_usec > 0
+        ? g_get_monotonic_time() + idle_timeout_usec : 0;
     g_mutex_lock(&pump->lock);
-    for (;;) {
-        if (pump->stopping) {
-            g_mutex_unlock(&pump->lock);
-            return FALSE;
-        }
-
-        const gint64 now = g_get_monotonic_time();
-        const gint64 next_allowed = pump->last_dispatch_usec + min_interval_usec;
-
-        if (pump->event_pending || pump->playing) {
-            if (now >= next_allowed) {
-                pump->event_pending = FALSE;
-                pump->last_dispatch_usec = now;
-                g_mutex_unlock(&pump->lock);
-                return TRUE;
-            }
-            g_cond_wait_until(&pump->cond, &pump->lock, next_allowed);
+    while (!pump->stopping) {
+        if (pump->event_pending) {
+            if (!pump->playing || !earliest_usec || g_get_monotonic_time() >= earliest_usec)
+                break;
+            g_cond_wait_until(&pump->cond, &pump->lock, earliest_usec);
+        } else if (pump->playing && idle_deadline) {
+            if (!g_cond_wait_until(&pump->cond, &pump->lock, idle_deadline))
+                break;
         } else {
-            /* Paused with no pending frame: sleep until someone notifies. */
             g_cond_wait(&pump->cond, &pump->lock);
         }
     }
+    pump->event_pending = FALSE;
+    const gboolean running = !pump->stopping;
+    g_mutex_unlock(&pump->lock);
+    return running;
 }

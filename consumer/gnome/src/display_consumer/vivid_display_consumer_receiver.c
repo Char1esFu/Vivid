@@ -2,6 +2,7 @@
 
 #include "vivid_display_consumer_receiver.h"
 
+#include "vivid_drm_sync.h"
 #include "../protocol/vivid_display_protocol.h"
 
 #include <errno.h>
@@ -65,82 +66,26 @@ set_fd_nonblocking(gint fd)
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-static GUnixFDList*
-build_fd_list_from_recv_state(VividDisplayRecvState* state,
-                              GError**                error)
-{
-    GUnixFDList* fd_list = g_unix_fd_list_new();
-
-    for (size_t i = 0; i < state->n_fds; i++) {
-        if (state->fds[i] < 0)
-            continue;
-
-        /*
-         * GUnixFDList duplicates each fd on append. The recv state keeps owning
-         * the original SCM_RIGHTS descriptors until vivid_display_recv_state_clear()
-         * closes them, while the emitted fd list owns a second set that remains
-         * valid for consumers after this function returns.
-         */
-        if (g_unix_fd_list_append(fd_list, state->fds[i], error) < 0) {
-            g_object_unref(fd_list);
-            return NULL;
-        }
-    }
-
-    return fd_list;
-}
-
-static void
-close_emitted_fd_list_contents(GUnixFDList* fd_list)
-{
-    gint n_fds = 0;
-    g_autofree gint* fds = g_unix_fd_list_steal_fds(fd_list, &n_fds);
-
-    for (gint i = 0; i < n_fds; i++) {
-        if (fds[i] >= 0)
-            close(fds[i]);
-    }
-}
-
 static void
 emit_complete_frame(VividDisplayConsumerReceiver* self)
 {
-    GError* error = NULL;
-    GBytes* body = g_bytes_new(self->recv_state->body, self->recv_state->body_len);
-    GUnixFDList* fd_list = build_fd_list_from_recv_state(self->recv_state, &error);
+    VividDisplayRecvState* state = self->recv_state;
+    g_autoptr(GBytes) body = g_bytes_new(state->body, state->body_len);
 
-    if (!fd_list) {
-        emit_protocol_error(self,
-                            error ? error->code : -EMFILE,
-                            error ? error->message : "failed to duplicate received fds");
-        g_clear_error(&error);
-        g_bytes_unref(body);
-        return;
+    /* The list takes ownership of the SCM_RIGHTS descriptors and copies
+     * only the array. The receive state can be cleared as soon as we return. */
+    g_autoptr(GUnixFDList) fd_list = g_unix_fd_list_new_from_array(state->fds, state->n_fds);
+    state->n_fds = 0;
+    g_signal_emit(self, signals[SIGNAL_FRAME], 0, (guint)state->opcode, body, fd_list);
+
+    /* FRAME_READY transfers its pair directly to the blitter. Close any
+     * descriptors left by a bind or a rejected frame now, since GJS can
+     * retain the signal arguments until its next collection. */
+    if (g_unix_fd_list_get_length(fd_list)) {
+        gint count = 0;
+        g_autofree gint* fds = g_unix_fd_list_steal_fds(fd_list, &count);
+        vivid_display_close_fds(fds, count);
     }
-
-    /*
-     * The frame signal is the display module boundary between socket transport and the
-     * higher-level GNOME consumer. It intentionally exposes the raw opcode,
-     * body bytes, and fd list without knowing about Clutter/COGL. A later
-     * display actor can consume these same objects to import DMA-BUFs.
-     */
-    g_signal_emit(self,
-                  signals[SIGNAL_FRAME],
-                  0,
-                  (guint)self->recv_state->opcode,
-                  body,
-                  fd_list);
-
-    /*
-     * GObject signals run synchronously, and every consumer that needs an fd
-     * obtains its own descriptor with g_unix_fd_list_get() before returning.
-     * GJS may nevertheless retain the signal argument wrapper until a later GC
-     * cycle. Explicitly empty the transport list here so that wrapper lifetime
-     * never controls the lifetime of per-frame sync_file/syncobj descriptors.
-     */
-    close_emitted_fd_list_contents(fd_list);
-    g_object_unref(fd_list);
-    g_bytes_unref(body);
 }
 
 static gboolean
@@ -150,33 +95,28 @@ receiver_fd_ready(gint         fd,
 {
     VividDisplayConsumerReceiver* self = VIVID_DISPLAY_CONSUMER_RECEIVER(user_data);
 
-    if ((condition & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)) != 0) {
-        self->source_id = 0;
-        receiver_clear_recv_state(self);
-        g_signal_emit(self, signals[SIGNAL_CLOSED], 0);
-        return G_SOURCE_REMOVE;
-    }
-
-    for (;;) {
-        const int result = vivid_display_recv_frame_nonblocking(fd, self->recv_state);
-
+    /* A peer can close after writing its last FRAME_READY. Drain readable
+     * messages even on hangup so their release objects reach the consumer. */
+    int result = 0;
+    while ((condition & G_IO_IN) && !(condition & G_IO_NVAL)) {
+        result = vivid_display_recv_frame_nonblocking(fd, self->recv_state);
         if (result == VIVID_DISPLAY_CODEC_FRAME_NEED_IO)
             return G_SOURCE_CONTINUE;
+        if (result != VIVID_DISPLAY_CODEC_FRAME_DONE)
+            break;
 
-        if (result == VIVID_DISPLAY_CODEC_FRAME_DONE) {
-            emit_complete_frame(self);
-            receiver_clear_recv_state(self);
-            continue;
-        }
-
-        self->source_id = 0;
+        emit_complete_frame(self);
         receiver_clear_recv_state(self);
-        emit_protocol_error(self,
-                            result,
-                            g_strerror(result < 0 ? -result : result));
-        g_signal_emit(self, signals[SIGNAL_CLOSED], 0);
-        return G_SOURCE_REMOVE;
+        if (self->source_id == 0)
+            return G_SOURCE_REMOVE;
     }
+
+    self->source_id = 0;
+    receiver_clear_recv_state(self);
+    if (result < 0 && result != -ECONNRESET)
+        emit_protocol_error(self, result, g_strerror(-result));
+    g_signal_emit(self, signals[SIGNAL_CLOSED], 0);
+    return G_SOURCE_REMOVE;
 }
 
 static void
@@ -307,6 +247,25 @@ vivid_display_consumer_receiver_start(VividDisplayConsumerReceiver* self)
                                          g_object_ref(self),
                                          g_object_unref);
     return self->source_id != 0;
+}
+
+void
+vivid_display_consumer_receiver_drain(VividDisplayConsumerReceiver* self,
+                                      const gchar*                  render_node)
+{
+    g_return_if_fail(VIVID_DISPLAY_CONSUMER_IS_RECEIVER(self));
+
+    /* Application shutdown runs on the receiver's main context. Complete
+     * unread releases without dispatching another frame into a closing window. */
+    const int fd = vivid_drm_sync_open(render_node);
+    if (fd < 0) {
+        g_warning("Cannot open %s for pending frame releases: %s", render_node, g_strerror(-fd));
+        return;
+    }
+    const int rc = vivid_drm_sync_drain(self->socket_fd, self->recv_state, fd);
+    close(fd);
+    if (rc < 0)
+        g_warning("Cannot release queued display frames: %s", g_strerror(-rc));
 }
 
 void

@@ -1,5 +1,6 @@
 const dom = {
   statusText: document.querySelector('#statusText'),
+  gpuWarning: document.querySelector('#gpuWarning'),
   refreshButton: document.querySelector('#refreshButton'),
   themeButton: document.querySelector('#themeButton'),
   languageSelect: document.querySelector('#languageSelect'),
@@ -46,12 +47,11 @@ const app = {
   browserFilterState: null,
   selectedProject: null,
   selectedOverrides: {},
-  propertyRows: new Map(),
   propertySections: [],
   settingControls: new Map(),
   configTimers: new Map(),
   propertyTimer: 0,
-  projectRenderToken: 0,
+  projectCards: new Map(),
   projectRenderHandle: null,
   stateOutputDirty: true,
   stateOutputRenderHandle: null,
@@ -112,10 +112,12 @@ const TRANSLATIONS = {
     'display.toggleMute': 'Mute wallpaper',
     'empty.noConfigurableProperties': 'This wallpaper has no configurable properties.',
     'empty.noMatches': 'No wallpapers match the current filters.',
-    'empty.setLibrary': 'Set Steam Library in Settings to browse wallpapers.',
+    'empty.setLibrary': 'Choose a Steam library, local folder or video file in Settings.',
     'filter.contentRating': 'Content Rating',
     'filter.tags': 'Tags',
     'filter.type': 'Type',
+    'gpu.unavailable': 'Vivid found no usable Vulkan GPU. Check your graphics driver and access to /dev/dri.',
+    'gpu.missingNvidiaExtension': 'No usable Vulkan GPU. Flatpak did not mount {extension} for the running NVIDIA driver. Run flatpak update on the host, then restart Vivid.',
     'inspector.noneSelected': 'No wallpaper selected',
     'inspector.wallpaper': 'Wallpaper',
     'label.filter': 'Filter',
@@ -140,8 +142,8 @@ const TRANSLATIONS = {
     'section.reset': 'Reset',
     'section.scene': 'Scene Settings',
     'section.web': 'Web Settings',
-    'setting.change-wallpaper-directory-path.name': 'Steam Library',
-    'setting.change-wallpaper-directory-path.note': 'Wallpaper Engine library root',
+    'setting.change-wallpaper-directory-path.name': 'Wallpaper Library',
+    'setting.change-wallpaper-directory-path.note': 'Path to a Steam library, local folder or video file (MP4, M4V, MOV, MKV, WebM)',
     'setting.change-wallpaper-interval.name': 'Change Wallpaper Interval',
     'setting.change-wallpaper-interval.note': 'Minutes',
     'setting.change-wallpaper-mode.name': 'Change Wallpaper Mode',
@@ -294,10 +296,12 @@ const TRANSLATIONS = {
     'display.toggleMute': '静音壁纸',
     'empty.noConfigurableProperties': '这个壁纸没有可配置属性。',
     'empty.noMatches': '没有壁纸匹配当前筛选条件。',
-    'empty.setLibrary': '请在设置中填写 Steam 库路径以浏览壁纸。',
+    'empty.setLibrary': '请在设置中填写 Steam 库、本地文件夹或视频文件的路径。',
     'filter.contentRating': '内容分级',
     'filter.tags': '标签',
     'filter.type': '类型',
+    'gpu.unavailable': 'Vivid 未找到可用的 Vulkan GPU。请检查显卡驱动和 /dev/dri 的访问权限。',
+    'gpu.missingNvidiaExtension': '未找到可用的 Vulkan GPU。Flatpak 未加载与当前 NVIDIA 驱动匹配的扩展 {extension}。请在宿主机运行 flatpak update，然后重启 Vivid。',
     'inspector.noneSelected': '未选择壁纸',
     'inspector.wallpaper': '壁纸',
     'label.filter': '筛选',
@@ -322,8 +326,8 @@ const TRANSLATIONS = {
     'section.reset': '恢复默认',
     'section.scene': '场景设置',
     'section.web': '网页设置',
-    'setting.change-wallpaper-directory-path.name': 'Steam 库',
-    'setting.change-wallpaper-directory-path.note': 'Wallpaper Engine 库根目录',
+    'setting.change-wallpaper-directory-path.name': '壁纸库',
+    'setting.change-wallpaper-directory-path.note': '填写 Steam 库、本地文件夹或视频文件（MP4、M4V、MOV、MKV、WebM）的路径',
     'setting.change-wallpaper-interval.name': '自动更换间隔',
     'setting.change-wallpaper-interval.note': '分钟',
     'setting.change-wallpaper-mode.name': '自动更换模式',
@@ -751,8 +755,8 @@ const SETTINGS = [
   {
     section: 'general',
     key: 'change-wallpaper-directory-path',
-    name: 'Steam Library',
-    note: 'Wallpaper Engine library root',
+    name: 'Wallpaper Library',
+    note: 'Path to a Steam library, local folder or video file (MP4, M4V, MOV, MKV, WebM)',
     type: 'text',
     debounce: 650,
     afterSave: refreshProjects,
@@ -1023,28 +1027,6 @@ const displaySettingsHiddenFromSettingsPage = new Set([
 const browserSortKeys = new Set(['name', 'updated-time', 'type']);
 const contentRatings = ['Everyone', 'Questionable', 'Mature'];
 
-const editablePropertyTypes = new Set([
-  'bool',
-  'color',
-  'combo',
-  'directory',
-  'file',
-  'scenetexture',
-  'slider',
-  'textinput',
-]);
-
-const stringPropertyTypes = new Set([
-  'color',
-  'combo',
-  'directory',
-  'file',
-  'group',
-  'scenetexture',
-  'text',
-  'textinput',
-]);
-
 const allowedMarkupTags = new Set([
   'a',
   'b',
@@ -1106,6 +1088,17 @@ async function requestJson(path, options = {}) {
 
 function controlPayload(response) {
   return response?.control?.payload ?? response?.state ?? {};
+}
+
+function renderGpuWarning() {
+  const devices = app.state?.['gpu-devices'];
+  const extension = app.state?.['missing-nvidia-extension'];
+  dom.gpuWarning.hidden = !Array.isArray(devices) || devices.length > 0;
+  if (!dom.gpuWarning.hidden) {
+    dom.gpuWarning.textContent = extension
+      ? t('gpu.missingNvidiaExtension', {extension})
+      : t('gpu.unavailable');
+  }
 }
 
 function gpuDeviceNode(device) {
@@ -1195,13 +1188,9 @@ function settingOptions(definition, currentValue = '') {
 }
 
 function rebuildSelectOptions(definition, control, currentValue = '') {
-  control.replaceChildren();
-  for (const [value, text] of settingOptions(definition, currentValue)) {
-    const option = document.createElement('option');
-    option.value = value;
-    option.textContent = text;
-    control.append(option);
-  }
+  const options = settingOptions(definition, currentValue);
+  control.replaceChildren(...options.map(([value, text]) => new Option(text, value)));
+  setSelectValue(control, currentValue);
 }
 
 function isStateOutputVisible() {
@@ -1228,6 +1217,7 @@ function scheduleStateOutputRender() {
 }
 
 function updateStateOutput() {
+  renderGpuWarning();
   /*
    * The producer state can grow with per-wallpaper property payloads. Keep the
    * developer JSON accurate without serializing and painting a large hidden
@@ -1235,10 +1225,6 @@ function updateStateOutput() {
    */
   app.stateOutputDirty = true;
   scheduleStateOutputRender();
-}
-
-function cloneJson(value) {
-  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 }
 
 function parseJsonObject(value) {
@@ -1706,7 +1692,6 @@ function applySettingControlValue(definition, value) {
     break;
   case 'select':
     rebuildSelectOptions(definition, control, value);
-    control.value = value !== undefined && value !== null ? `${value}` : '';
     break;
   case 'list':
     control.value = Array.isArray(value) ? value.join(', ') : `${value ?? ''}`;
@@ -1753,7 +1738,6 @@ async function resetAllDefaults() {
     app.selectedProject = null;
     app.selectedOverrides = {};
     app.browserFilterState = null;
-    app.propertyRows.clear();
     app.propertySections = [];
     await refreshState({projects: true});
     setLocalizedStatus('status.defaultsRestored', 'ok');
@@ -1885,9 +1869,7 @@ function updateSettingTexts() {
     if (note)
       note.textContent = settingNote(definition);
     if (definition.type === 'select') {
-      const currentValue = control.value;
-      rebuildSelectOptions(definition, control, currentValue);
-      control.value = currentValue;
+      rebuildSelectOptions(definition, control, control.value);
     } else if (definition.type === 'rules') {
       renderApplicationRulesControl(control, definition, readApplicationRules(control));
     }
@@ -1974,7 +1956,7 @@ function payloadToOverrides(project, payload) {
   const source = parseJsonObject(payload);
   const overrides = {};
   for (const property of project?.sceneProperties ?? []) {
-    if (!editablePropertyTypes.has(property.type))
+    if (!property.editable)
       continue;
     if (!Object.prototype.hasOwnProperty.call(source, property.name))
       continue;
@@ -2068,28 +2050,29 @@ function savedProjectsForDisplay(displayKey) {
   return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
 }
 
-function storedProjectEntry(displayKey, projectPath) {
-  if (!displayKey || !projectPath)
-    return {};
-  const entry = savedProjectsForDisplay(displayKey)[projectPath];
-  return entry && typeof entry === 'object' && !Array.isArray(entry) ? cloneJson(entry) : {};
+function storedOverridesForProject(displayKey, project) {
+  const stored = savedProjectsForDisplay(displayKey)[project.path];
+  const payload = stored?.['user-properties'] ?? stored?.userProperties;
+  return payload ? payloadToOverrides(project, payload) : {};
 }
 
-function writeStoredProjectEntry(displayKey, project, payload) {
-  if (!displayKey || !project?.path)
+function setStoredPayloadForProject(displayKey, project, payload) {
+  if (!displayKey)
     return;
-  const projects = {...perOutputProjects()};
-  const entry = {...perOutputEntryByKey(displayKey)};
-  const saved = {...savedProjectsForDisplay(displayKey)};
-  saved[project.path] = {
+  const entry = {
+    ...perOutputEntryByKey(displayKey),
+    'project-path': project.path,
     'project-type': project.type,
-    'user-properties': cloneJson(payload ?? {}),
+    'saved-projects': {
+      ...savedProjectsForDisplay(displayKey),
+      [project.path]: {'project-type': project.type, 'user-properties': payload},
+    },
   };
-  entry['saved-projects'] = saved;
+  delete entry.savedProjects;
   delete entry['user-properties'];
   delete entry.userProperties;
-  projects[displayKey] = entry;
-  app.global['per-output-projects'] = projects;
+  app.global['per-output-projects'] = {...perOutputProjects(), [displayKey]: entry};
+  updateStateOutput();
 }
 
 function sortedLiveOutputs() {
@@ -2437,22 +2420,12 @@ function closeDisplayMenus() {
     .forEach(menu => menu.classList.remove('is-open'));
 }
 
-function syncDisplayModeSelect() {
-  if (!dom.displayModeSelect)
-    return;
-  dom.displayModeSelect.value = multiDisplayMode();
-  const wrapper = dom.displayModeSelect.closest('.custom-select');
-  const text = wrapper?.querySelector('.custom-select-trigger-text');
-  const selected = dom.displayModeSelect.options[dom.displayModeSelect.selectedIndex];
-  if (text && selected)
-    text.textContent = selected.textContent;
-}
-
 function renderDisplayModal() {
   if (!dom.displayCanvas)
     return;
   const outputs = sortedLiveOutputs();
-  syncDisplayModeSelect();
+  if (dom.displayModeSelect)
+    setSelectValue(dom.displayModeSelect, multiDisplayMode());
   if (dom.displayRemoveWallpaperButton)
     dom.displayRemoveWallpaperButton.disabled = !activeProjectPath();
   dom.displayCanvas.classList.toggle('is-empty', outputs.length === 0);
@@ -2498,77 +2471,15 @@ function activeProjectPath() {
   return projectPathFromOutputEntry(entry);
 }
 
-function activeUserPropertiesForProject(project) {
-  if (!project || activeProjectPath() !== project.path)
-    return undefined;
-  const displayKey = outputDisplayKey(wallpaperTargetOutput());
-  const stored = storedProjectEntry(displayKey, project.path);
-  const storedProperties = stored?.['user-properties'] ?? stored?.userProperties;
-  if (storedProperties !== undefined && typeof storedProperties === 'object')
-    return storedProperties;
-  return undefined;
-}
-
-function updatePerOutputProjectEntry(project) {
-  const key = outputDisplayKey(wallpaperTargetOutput());
-  if (!key || !project)
-    return false;
-
-  const projects = {...perOutputProjects()};
-  const previous = projects[key] && typeof projects[key] === 'object' ? projects[key] : {};
-  const entry = {
-    ...previous,
-    'project-path': project.path,
-    'project-type': project.type,
-  };
-  delete entry['user-properties'];
-  delete entry.userProperties;
-  projects[key] = entry;
-  app.global['per-output-projects'] = projects;
-  return true;
-}
-
-function storedPayloadForProject(project) {
-  if (!project)
-    return {};
-  const displayKey = outputDisplayKey(wallpaperTargetOutput());
-  const stored = storedProjectEntry(displayKey, project.path);
-  const storedProperties = stored?.['user-properties'] ?? stored?.userProperties;
-  if (storedProperties !== undefined && typeof storedProperties === 'object')
-    return cloneJson(storedProperties);
-  return {};
-}
-
-function setStoredPayloadForProject(project, payload) {
-  if (!project)
-    return;
-  const displayKey = outputDisplayKey(wallpaperTargetOutput());
-  writeStoredProjectEntry(displayKey, project, payload);
-  updatePerOutputProjectEntry(project);
-  updateStateOutput();
-}
-
 function syncSelectedProjectFromState() {
-  const projectPath = activeProjectPath();
+  const displayKey = outputDisplayKey(wallpaperTargetOutput());
+  const projectPath = projectPathFromOutputEntry(perOutputEntryByKey(displayKey));
   app.selectedProject = projectPath ? projectByPath(projectPath) : null;
   app.selectedOverrides = app.selectedProject
-    ? payloadToOverrides(app.selectedProject, storedPayloadForProject(app.selectedProject))
+    ? storedOverridesForProject(displayKey, app.selectedProject)
     : {};
   updateActiveProjectCard(projectPath);
   renderInspector();
-}
-
-function buildValueMap(project, overrides = {}) {
-  const valueMap = {};
-  /*
-   * Conditions are evaluated against effective user-visible values, not the raw
-   * defaults from project.json. Persisted per-wallpaper overrides therefore win
-   * whenever a property condition references another property, matching the old
-   * Vivid Browse inspector semantics.
-   */
-  for (const property of project?.sceneProperties ?? [])
-    valueMap[property.name] = resolvePropertyValue(property, overrides);
-  return valueMap;
 }
 
 function isTruthy(value) {
@@ -2596,14 +2507,10 @@ function parseExpressionNumber(value) {
 }
 
 class SceneConditionParser {
-  constructor(project, expression, valueMap, enabledMap, stack) {
-    this.project = project;
-    this.expression = expression ?? '';
-    this.valueMap = valueMap;
-    this.enabledMap = enabledMap;
-    this.stack = stack;
+  constructor(expression, readProperty) {
+    this.expression = expression;
+    this.readProperty = readProperty;
     this.index = 0;
-    this.propertyMap = new Map((project?.sceneProperties ?? []).map(property => [property.name, property]));
   }
 
   parse() {
@@ -2647,7 +2554,7 @@ class SceneConditionParser {
 
     while (true) {
       this.skipWhitespace();
-      const operator = this.consumeOperator(['==', '!=', '<=', '>=', '<', '>']);
+      const operator = this.consumeOperator(['===', '!==', '==', '!=', '<=', '>=', '<', '>']);
       if (!operator)
         break;
 
@@ -2655,12 +2562,13 @@ class SceneConditionParser {
       if (right === undefined)
         return undefined;
 
-      if (operator === '==') {
-        value = this.areEqual(value, right);
+      if (operator === '===' || operator === '!==') {
+        value = operator === '===' ? value === right : value !== right;
         continue;
       }
-      if (operator === '!=') {
-        value = !this.areEqual(value, right);
+      if (operator === '==' || operator === '!=') {
+        const equal = this.areEqual(value, right);
+        value = operator === '==' ? equal : !equal;
         continue;
       }
 
@@ -2708,15 +2616,34 @@ class SceneConditionParser {
         return true;
       if (identifier === 'false')
         return false;
-      const propertyName = this.consume('.value') ? identifier : identifier;
-      if (!this.isPropertyEnabled(propertyName))
-        return undefined;
-      return Object.prototype.hasOwnProperty.call(this.valueMap, propertyName)
-        ? this.valueMap[propertyName]
-        : undefined;
+      this.consume('.value');
+      const value = this.readProperty(identifier);
+      if (typeof value === 'string' && this.consume('.'))
+        return this.parseTextOperation(value);
+      return value;
     }
 
     return this.parseNumber();
+  }
+
+  parseTextOperation(value) {
+    const operation = this.parseIdentifier();
+    if (operation === 'length')
+      return value.length;
+    this.skipWhitespace();
+    if (!this.consume('('))
+      return undefined;
+    const argument = this.parseOr();
+    this.skipWhitespace();
+    if (argument === undefined || !this.consume(')'))
+      return undefined;
+    switch (operation) {
+    case 'startsWith': return value.startsWith(argument);
+    case 'endsWith': return value.endsWith(argument);
+    case 'includes': return value.includes(argument);
+    case 'indexOf': return value.indexOf(argument);
+    default: return undefined;
+    }
   }
 
   parseQuotedString() {
@@ -2784,56 +2711,53 @@ class SceneConditionParser {
       return left.trim() === right.trim();
     return isTruthy(left) === isTruthy(right);
   }
-
-  isPropertyEnabled(propertyName) {
-    if (!this.propertyMap.has(propertyName))
-      return false;
-    if (this.enabledMap.has(propertyName))
-      return this.enabledMap.get(propertyName);
-    if (this.stack.includes(propertyName))
-      return false;
-    const property = this.propertyMap.get(propertyName);
-    if (!property.condition) {
-      this.enabledMap.set(propertyName, true);
-      return true;
-    }
-    this.stack.push(propertyName);
-    const parser = new SceneConditionParser(
-      this.project,
-      property.condition,
-      this.valueMap,
-      this.enabledMap,
-      this.stack,
-    );
-    const result = parser.parse();
-    this.stack.pop();
-    this.enabledMap.set(propertyName, result);
-    return result;
-  }
 }
 
-function isPropertyVisible(project, property, valueMap, enabledMap = new Map()) {
-  if (!property)
-    return false;
-  if (!property.condition)
-    return true;
-  return new SceneConditionParser(project, property.condition, valueMap, enabledMap, []).parse();
+function createPropertyVisibility(project, overrides) {
+  const properties = new Map(project.sceneProperties.map(property => [property.name, property]));
+  const results = new Map();
+
+  function readProperty(name) {
+    const property = properties.get(name);
+    // Web listeners receive all properties, including hidden controls. Scene
+    // bindings instead disable a property when its own condition is false.
+    if (!property || (project.type !== 'web' && !isVisible(property)))
+      return undefined;
+    return resolvePropertyValue(property, overrides);
+  }
+
+  function isVisible(property) {
+    const condition = property.condition;
+    if (!condition)
+      return true;
+    if (results.has(condition))
+      return results.get(condition);
+
+    // A group and its controls often share an expression. Evaluate it once per
+    // edit, treating recursive references as disabled until evaluation finishes.
+    results.set(condition, false);
+    const visible = new SceneConditionParser(condition, readProperty).parse();
+    results.set(condition, visible);
+    return visible;
+  }
+  return isVisible;
 }
 
 function updateInspectorVisibility() {
   if (!app.selectedProject)
     return;
-  const valueMap = buildValueMap(app.selectedProject, app.selectedOverrides);
-  const enabledMap = new Map();
+  const isVisible = createPropertyVisibility(app.selectedProject, app.selectedOverrides);
   for (const section of app.propertySections) {
-    const groupVisible = section.groupProperty
-      ? isPropertyVisible(app.selectedProject, section.groupProperty, valueMap, enabledMap)
-      : true;
+    const groupVisible = !section.groupProperty || isVisible(section.groupProperty);
     let visibleRowCount = 0;
 
     for (const entry of section.rows) {
-      const visible = groupVisible && isPropertyVisible(app.selectedProject, entry.property, valueMap, enabledMap);
+      const visible = groupVisible && isVisible(entry.property);
       entry.row.classList.toggle('is-hidden', !visible);
+      if (visible && entry.conditionalOptions) {
+        for (const {option, item} of entry.conditionalOptions)
+          item.hidden = !isVisible(option);
+      }
       if (visible)
         visibleRowCount++;
     }
@@ -2877,8 +2801,9 @@ function hexToColorString(hex, defaultValue) {
 async function sendWallpaperProperties() {
   if (!app.selectedProject)
     return;
+  const displayKey = outputDisplayKey(wallpaperTargetOutput());
   const payload = buildUserPropertyPayload(app.selectedProject, app.selectedOverrides);
-  setStoredPayloadForProject(app.selectedProject, payload);
+  setStoredPayloadForProject(displayKey, app.selectedProject, payload);
   setLocalizedStatus('status.applyingProperties', 'working');
   try {
     await requestJson('/api/wallpaper/properties', {
@@ -2887,7 +2812,7 @@ async function sendWallpaperProperties() {
         projectPath: app.selectedProject.path,
         wallpaperId: app.selectedProject.path,
         projectType: app.selectedProject.type,
-        displayKey: outputDisplayKey(wallpaperTargetOutput()),
+        displayKey,
         properties: payload,
       }),
     });
@@ -2918,15 +2843,15 @@ function updateProperty(property, rawValue) {
 
 function createPropertyRow(property) {
   const row = document.createElement('div');
+  const entry = {property, row};
   row.className = 'property-row';
   row.dataset.propertyName = property.name;
 
-  if (property.type === 'text') {
+  if (property.type === 'text' || property.type === 'label') {
     row.classList.add('is-text');
     const note = createMarkupElement(property.text, property.name, 'property-text rich-markup', app.selectedProject);
     row.append(note);
-    app.propertyRows.set(property.name, row);
-    return row;
+    return entry;
   }
 
   const label = document.createElement('div');
@@ -2967,6 +2892,10 @@ function createPropertyRow(property) {
       const item = document.createElement('option');
       item.value = option.value;
       item.textContent = stripMarkup(option.text, option.value);
+      if (option.condition) {
+        entry.conditionalOptions ??= [];
+        entry.conditionalOptions.push({option, item});
+      }
       control.append(item);
     }
     control.value = `${currentValue}`;
@@ -2993,26 +2922,7 @@ function createPropertyRow(property) {
   }
 
   row.append(label, controlWrap);
-  app.propertyRows.set(property.name, row);
-  return row;
-}
-
-function renderInspectorMessage(title, subtitle) {
-  dom.inspectorTitle.textContent = title;
-  dom.inspectorSubtitle.textContent = subtitle;
-  dom.inspectorType.textContent = t('type.none');
-  dom.inspectorPreview.replaceChildren();
-  dom.inspectorProperties.replaceChildren();
-  app.propertyRows.clear();
-  app.propertySections = [];
-  updateInspectorPanelState();
-}
-
-function setInspectorOpen(open, {focusPanel = false} = {}) {
-  app.inspectorOpen = Boolean(open && app.selectedProject);
-  updateInspectorPanelState();
-  if (focusPanel && app.inspectorOpen && !wideBrowseQuery.matches)
-    dom.inspectorTitle.focus?.();
+  return entry;
 }
 
 function updateInspectorPanelState() {
@@ -3031,26 +2941,24 @@ function updateInspectorPanelState() {
 }
 
 function renderInspector() {
-  const project = app.selectedProject;
-  if (!project) {
-    renderInspectorMessage(t('inspector.wallpaper'), t('inspector.noneSelected'));
+  updateInspectorPanelState();
+  dom.inspectorPreview.replaceChildren();
+  dom.inspectorProperties.replaceChildren();
+  app.propertySections = [];
+  if (!app.inspectorOpen)
     return;
-  }
 
+  const project = app.selectedProject;
   dom.inspectorTitle.textContent = project.title || project.basename || t('inspector.wallpaper');
   dom.inspectorSubtitle.textContent = project.path;
   dom.inspectorType.textContent = formatType(project.type);
-  dom.inspectorPreview.replaceChildren();
   if (project.previewPath) {
     const image = document.createElement('img');
     image.alt = '';
-    image.src = `/api/thumbnail?path=${encodeURIComponent(project.previewPath)}`;
+    image.src = projectPreviewImageSource(project);
     dom.inspectorPreview.append(image);
   }
 
-  dom.inspectorProperties.replaceChildren();
-  app.propertyRows.clear();
-  app.propertySections = [];
   const properties = project.sceneProperties ?? [];
   if (properties.length === 0) {
     const empty = document.createElement('p');
@@ -3087,46 +2995,44 @@ function renderInspector() {
       app.propertySections.push(currentSection);
       continue;
     }
-    const row = createPropertyRow(property);
-    currentGroup.append(row);
-    currentSection.rows.push({property, row});
+    const entry = createPropertyRow(property);
+    currentGroup.append(entry.row);
+    currentSection.rows.push(entry);
   }
   updateInspectorVisibility();
   enhanceAllSelects(dom.inspectorProperties);
-  updateInspectorPanelState();
 }
 
 function scrollProjectCardIntoView(projectPath = activeProjectPath()) {
-  if (!projectPath || !dom.projectGrid)
-    return;
-  const card = [...dom.projectGrid.querySelectorAll('.project-card')]
-    .find(item => item.dataset.projectPath === projectPath);
-  card?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  app.projectCards.get(projectPath)?.scrollIntoView({block: 'nearest', inline: 'nearest'});
 }
 
 function closeInspectorAndRestoreProject() {
   const projectPath = app.selectedProject?.path ?? activeProjectPath();
-  setInspectorOpen(false);
+  app.inspectorOpen = false;
+  renderInspector();
   requestAnimationFrame(() => scrollProjectCardIntoView(projectPath));
 }
 
 function updateActiveProjectCard(projectPath = activeProjectPath()) {
-  for (const card of dom.projectGrid.querySelectorAll('.project-card'))
-    card.classList.toggle('is-active', card.dataset.projectPath === projectPath);
+  dom.projectGrid.querySelector('.project-card.is-active')?.classList.remove('is-active');
+  app.projectCards.get(projectPath)?.classList.add('is-active');
 }
 
 async function selectProject(project, {openInspector = false} = {}) {
   const displayKey = outputDisplayKey(wallpaperTargetOutput());
 
   app.selectedProject = project;
-  app.selectedOverrides = payloadToOverrides(project, storedPayloadForProject(project));
+  app.selectedOverrides = storedOverridesForProject(displayKey, project);
   updateActiveProjectCard(project.path);
-  renderInspector();
   if (openInspector)
-    setInspectorOpen(true, {focusPanel: true});
+    app.inspectorOpen = true;
+  renderInspector();
+  if (openInspector && !wideBrowseQuery.matches)
+    dom.inspectorTitle.focus?.();
 
   const payload = buildUserPropertyPayload(project, app.selectedOverrides);
-  setStoredPayloadForProject(project, payload);
+  setStoredPayloadForProject(displayKey, project, payload);
   setLocalizedStatus('status.selectingWallpaper', 'working');
   try {
     await requestJson('/api/wallpaper/select', {
@@ -3165,6 +3071,7 @@ function buildProjectSearchText(project) {
 function prepareProjects(projects = []) {
   const prepared = [];
   app.projectByPath = new Map();
+  app.projectCards.clear();
   for (const project of projects) {
     const item = {
       ...project,
@@ -3217,7 +3124,7 @@ function syncBrowserControlsFromState() {
   const sortKey = browserSortKeys.has(app.global['project-browser-sort-key'])
     ? app.global['project-browser-sort-key']
     : 'name';
-  dom.projectSort.value = sortKey;
+  setSelectValue(dom.projectSort, sortKey);
 
   app.browserFilterState = normalizeBrowserFilterState(
     app.global['project-browser-filter-state'],
@@ -3258,11 +3165,80 @@ function visibleProjects() {
   return projects;
 }
 
-function createProjectCard(project, index) {
+// Native lazy loading can fetch several screens of previews. Keep about
+// one extra row ready in both the scrolling grid and the mobile page.
+const previewRowHeight = 280;
+const previewMargin = `${previewRowHeight}px 0px`;
+const previewObserver = new IntersectionObserver(entries => {
+  for (const {target, isIntersecting} of entries) {
+    if (!isIntersecting)
+      continue;
+    previewObserver.unobserve(target);
+    loadPreview(target);
+  }
+}, {rootMargin: previewMargin, scrollMargin: previewMargin});
+
+function loadPreview(image) {
+  image.src = image.dataset.src;
+  delete image.dataset.src;
+}
+
+function scheduleCardPreview(card, index, initialPreviews) {
+  const image = card.querySelector('img[data-src]');
+  if (!image)
+    return;
+  if (index >= initialPreviews && 'scrollMargin' in previewObserver) {
+    previewObserver.observe(image);
+    return;
+  }
+  image.loading = index < initialPreviews ? 'eager' : 'lazy';
+  image.fetchPriority = index < 12 ? 'high' : 'low';
+  loadPreview(image);
+}
+
+let previewImage = null;
+let previewTimer = 0;
+
+function gifPosterUrl(src) {
+  return `${src}&poster=1`;
+}
+
+function setAnimatedPreview(image) {
+  if (image === previewImage)
+    return;
+  if (previewTimer) {
+    window.clearTimeout(previewTimer);
+    previewTimer = 0;
+  } else if (previewImage) {
+    previewImage.src = gifPosterUrl(previewImage.dataset.animation);
+  }
+  previewImage = image;
+  if (image) {
+    // Scrolling or moving across the grid should not fetch every GIF along the way.
+    previewTimer = window.setTimeout(() => {
+      previewTimer = 0;
+      image.src = image.dataset.animation;
+    }, 160);
+  }
+}
+
+function handlePreviewInteraction(event) {
+  if (event.pointerType === 'touch' ||
+      (event.type === 'focusin' && !event.target.matches(':focus-visible')))
+    return;
+  const card = event.target.closest('.project-card');
+  if (!card || card.contains(event.relatedTarget))
+    return;
+  if (event.type === 'pointerover' || event.type === 'focusin')
+    setAnimatedPreview(card.querySelector('img[data-animation]'));
+  else if (card.contains(previewImage))
+    setAnimatedPreview(null);
+}
+
+function createProjectCard(project) {
   const card = document.createElement('article');
   card.className = 'project-card';
   card.dataset.projectPath = project.path;
-  card.classList.toggle('is-active', activeProjectPath() === project.path);
   card.title = project.path;
 
   const selectButton = document.createElement('button');
@@ -3274,10 +3250,14 @@ function createProjectCard(project, index) {
   if (project.previewPath) {
     const image = document.createElement('img');
     image.alt = '';
-    image.loading = index < 12 ? 'eager' : 'lazy';
     image.decoding = 'async';
-    image.fetchPriority = index < 12 ? 'high' : 'low';
-    image.src = `/api/thumbnail?path=${encodeURIComponent(project.previewPath)}`;
+    const src = projectPreviewImageSource(project);
+    if (/\.gif$/i.test(project.previewPath)) {
+      image.dataset.animation = src;
+      image.dataset.src = gifPosterUrl(src);
+    } else {
+      image.dataset.src = src;
+    }
     thumb.append(image);
   } else {
     const fallback = document.createElement('div');
@@ -3317,14 +3297,13 @@ function createProjectCard(project, index) {
 }
 
 function cancelProjectRender() {
+  setAnimatedPreview(null);
   cancelIdleWork(app.projectRenderHandle);
   app.projectRenderHandle = null;
+  previewObserver.disconnect();
 }
 
-function appendProjectRenderBatch(projects, token, startIndex, startedAt, deadline = null) {
-  if (token !== app.projectRenderToken)
-    return;
-
+function appendProjectRenderBatch(projects, previousCards, startIndex, startedAt, deadline = null) {
   /*
    * Large Workshop libraries can contain hundreds or thousands of projects. A
    * single synchronous render makes the browser parse metadata, create images,
@@ -3333,13 +3312,21 @@ function appendProjectRenderBatch(projects, token, startIndex, startedAt, deadli
    * remains responsive while the visual design stays unchanged.
    */
   const fragment = document.createDocumentFragment();
+  // Let the browser start the first screen before the observer's first callback.
+  const initialPreviews = wideBrowseQuery.matches ? 8 * Math.ceil(innerHeight / previewRowHeight) : 12;
+  const activePath = app.selectedProject?.path;
   let index = startIndex;
   let rendered = 0;
   const hasIdleBudget = () =>
     deadline && !deadline.didTimeout && typeof deadline.timeRemaining === 'function' && deadline.timeRemaining() > 4;
 
   while (index < projects.length) {
-    fragment.append(createProjectCard(projects[index], index));
+    const project = projects[index];
+    const card = previousCards.get(project.path) ?? createProjectCard(project);
+    card.classList.toggle('is-active', activePath === project.path);
+    scheduleCardPreview(card, index, initialPreviews);
+    app.projectCards.set(project.path, card);
+    fragment.append(card);
     index++;
     rendered++;
     if (rendered >= projectRenderBatchSize && !hasIdleBudget())
@@ -3355,14 +3342,17 @@ function appendProjectRenderBatch(projects, token, startIndex, startedAt, deadli
   }
 
   app.projectRenderHandle = scheduleIdleWork(nextDeadline =>
-    appendProjectRenderBatch(projects, token, index, startedAt, nextDeadline));
+    appendProjectRenderBatch(projects, previousCards, index, startedAt, nextDeadline));
 }
 
 function renderProjects() {
   cancelProjectRender();
   const startedAt = performance.now();
   const projects = visibleProjects();
-  const token = ++app.projectRenderToken;
+  // Retain matching cards through this render only. Filtered-out previews can
+  // be released as soon as the last batch finishes.
+  const previousCards = app.projectCards;
+  app.projectCards = new Map();
   dom.projectGrid.replaceChildren();
   dom.projectCount.textContent = formatWallpaperCount(projects.length);
   dom.projectEmpty.classList.toggle('is-visible', projects.length === 0);
@@ -3373,7 +3363,7 @@ function renderProjects() {
     return;
   }
 
-  appendProjectRenderBatch(projects, token, 0, startedAt);
+  appendProjectRenderBatch(projects, previousCards, 0, startedAt);
 }
 
 function handleProjectGridClick(event) {
@@ -3404,7 +3394,7 @@ async function refreshState({projects = false} = {}) {
     updateStateOutput();
     populateSettings();
     renderDisplayModal();
-    if (app.projects.length > 0)
+    if (!projects && app.projects.length > 0)
       syncSelectedProjectFromState();
     setLocalizedStatus('status.connected', 'ok');
     if (projects)
@@ -3445,12 +3435,12 @@ async function refreshProjects() {
     syncBrowserControlsFromState();
     updateStateOutput();
     renderProjects();
-    renderInspector();
     renderDisplayModal();
     setLocalizedStatus('status.loadedWallpapers', 'ok', {count: app.projects.length});
   } catch (error) {
     setStatus(error.message, 'error');
     app.projects = prepareProjects([]);
+    syncSelectedProjectFromState();
     renderProjects();
   }
 }
@@ -3468,8 +3458,10 @@ function showView(viewId) {
 
 function refreshLocalizedUi() {
   localizeStaticDocument();
+  renderGpuWarning();
+  selectViews.get(dom.projectSort)?.();
   if (dom.languageSelect)
-    dom.languageSelect.value = app.locale;
+    setSelectValue(dom.languageSelect, app.locale);
   renderThemeButton();
   updateSettingTexts();
   if (app.statusLocalization) {
@@ -3477,10 +3469,10 @@ function refreshLocalizedUi() {
     setLocalizedStatus(key, state, replacements);
   }
   renderDynamicFilters();
+  app.projectCards.clear();
   renderProjects();
   renderInspector();
   renderDisplayModal();
-  updateInspectorPanelState();
 }
 
 function setLocale(locale, {persist = true} = {}) {
@@ -3516,6 +3508,8 @@ function installEventHandlers() {
   dom.refreshButton.addEventListener('click', () => refreshState({projects: true}));
   dom.inspectorBackButton.addEventListener('click', closeInspectorAndRestoreProject);
   dom.projectGrid.addEventListener('click', handleProjectGridClick);
+  for (const type of ['pointerover', 'pointerout', 'focusin', 'focusout'])
+    dom.projectGrid.addEventListener(type, handlePreviewInteraction);
   dom.stateDetails?.addEventListener('toggle', scheduleStateOutputRender);
   wideBrowseQuery.addEventListener('change', updateInspectorPanelState);
   let searchRenderTimer = 0;
@@ -3568,8 +3562,15 @@ function installEventHandlers() {
 /* ===================================================
    Custom Select Dropdown
    =================================================== */
+const selectViews = new WeakMap();
+
+function setSelectValue(select, value) {
+  select.value = value ?? '';
+  selectViews.get(select)?.();
+}
+
 function enhanceSelect(nativeSelect) {
-  if (nativeSelect.dataset.enhanced === '1') return;
+  if (selectViews.has(nativeSelect)) return;
 
   const wrapper = document.createElement('div');
   wrapper.className = 'custom-select';
@@ -3600,33 +3601,40 @@ function enhanceSelect(nativeSelect) {
   nativeSelect.parentNode.insertBefore(wrapper, nativeSelect);
   wrapper.append(nativeSelect);
 
-  nativeSelect.style.cssText = 'position:absolute;overflow:hidden;width:1px;height:1px;clip:rect(0,0,0,0);opacity:0;pointer-events:none';
-  nativeSelect.tabIndex = -1;
-  nativeSelect.setAttribute('aria-hidden', 'true');
-  nativeSelect.dataset.enhanced = '1';
+  // A wrapping label forwards clicks to the select. Keep it unfocusable so
+  // releasing the mouse doesn't blur the trigger and close the menu.
+  nativeSelect.hidden = true;
 
   let isOpen = false;
   let activeIndex = -1;
+  let choices = [];
 
   function syncText() {
-    const idx = nativeSelect.selectedIndex;
-    text.textContent = idx >= 0 ? nativeSelect.options[idx].textContent : '';
+    text.textContent = nativeSelect.selectedOptions[0]?.textContent ?? '';
+  }
+
+  function choose(option) {
+    if (option) {
+      nativeSelect.value = option.value;
+      nativeSelect.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+    close();
   }
 
   function renderOptions() {
     dropdown.replaceChildren();
-    const selIdx = nativeSelect.selectedIndex;
-    for (const option of nativeSelect.options) {
+    // Filter only the menu. A saved value remains selected while a dependent
+    // property hides its option, and becomes available again when restored.
+    choices = Array.from(nativeSelect.options).filter(option => !option.hidden && !option.disabled);
+    activeIndex = choices.indexOf(nativeSelect.selectedOptions[0]);
+    for (const option of choices) {
       const item = document.createElement('div');
       item.className = 'custom-select-option';
       item.textContent = option.textContent;
-      if (option.index === selIdx) item.classList.add('is-selected');
+      if (option.selected) item.classList.add('is-selected');
       item.addEventListener('mousedown', evt => {
         evt.preventDefault();
-        nativeSelect.value = option.value;
-        nativeSelect.dispatchEvent(new Event('change', {bubbles: true}));
-        syncText();
-        close();
+        choose(option);
       });
       dropdown.append(item);
     }
@@ -3643,32 +3651,27 @@ function enhanceSelect(nativeSelect) {
     isOpen = true;
     wrapper.classList.add('is-open');
     renderOptions();
-    activeIndex = nativeSelect.selectedIndex;
     updateActive();
-    document.addEventListener('mousedown', onOutside, true);
-    document.addEventListener('keydown', onKey);
   }
 
   function close() {
     if (!isOpen) return;
     isOpen = false;
     wrapper.classList.remove('is-open');
-    document.removeEventListener('mousedown', onOutside, true);
-    document.removeEventListener('keydown', onKey);
   }
 
-  function onOutside(evt) { if (!wrapper.contains(evt.target)) close(); }
-
   function onKey(evt) {
-    if (evt.key === 'Escape') { close(); trigger.focus(); return; }
+    if (!isOpen) {
+      if (['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(evt.key)) {
+        evt.preventDefault();
+        open();
+      }
+      return;
+    }
+    if (evt.key === 'Escape') { close(); return; }
     if (evt.key === 'Enter' || evt.key === ' ') {
       evt.preventDefault();
-      if (isOpen && activeIndex >= 0 && activeIndex < dropdown.children.length) {
-        nativeSelect.value = nativeSelect.options[activeIndex].value;
-        nativeSelect.dispatchEvent(new Event('change', {bubbles: true}));
-        syncText();
-      }
-      close();
+      choose(choices[activeIndex]);
       return;
     }
     if (evt.key === 'ArrowDown') {
@@ -3687,41 +3690,24 @@ function enhanceSelect(nativeSelect) {
 
   trigger.addEventListener('mousedown', evt => {
     evt.preventDefault();
+    trigger.focus({preventScroll: true});
     isOpen ? close() : open();
   });
+  trigger.addEventListener('keydown', onKey);
+  trigger.addEventListener('blur', close);
 
-  trigger.addEventListener('keydown', evt => {
-    if (evt.key === 'Enter' || evt.key === ' ' || evt.key === 'ArrowDown') {
-      evt.preventDefault();
-      open();
-    }
-  });
-
-  new MutationObserver(() => {
+  nativeSelect.addEventListener('change', syncText);
+  selectViews.set(nativeSelect, () => {
     syncText();
     if (isOpen) renderOptions();
-  }).observe(nativeSelect, {childList: true, subtree: true, attributes: true, attributeFilter: ['value']});
+  });
 
   syncText();
 }
 
 function enhanceAllSelects(root = document) {
-  root.querySelectorAll('select:not([data-enhanced="1"])').forEach(enhanceSelect);
+  root.querySelectorAll('select').forEach(enhanceSelect);
 }
-
-/* Patch rebuildSelectOptions so custom dropdowns stay in sync */
-const _origRebuild = rebuildSelectOptions;
-rebuildSelectOptions = function(def, ctrl, val) {
-  _origRebuild(def, ctrl, val);
-  if (ctrl.dataset.enhanced === '1') {
-    const wrap = ctrl.closest('.custom-select');
-    if (wrap) {
-      const txt = wrap.querySelector('.custom-select-trigger-text');
-      const sel = ctrl.options[ctrl.selectedIndex];
-      if (txt && sel) txt.textContent = sel.textContent;
-    }
-  }
-};
 
 app.locale = detectInitialLocale();
 app.themeMode = detectInitialThemeMode();

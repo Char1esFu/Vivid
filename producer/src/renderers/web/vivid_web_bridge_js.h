@@ -7,8 +7,8 @@
  * It emulates the Wallpaper Engine web API surface (wallpaperPropertyListener,
  * wallpaperRegisterAudioListener, wallpaperRegisterMedia*Listener) on top of
  * push-style __vivid* entry points that the browser process drives with
- * ExecuteJavaScript. There is no HTTP polling and no URL rewriting: pages run
- * directly from their file:// project directory.
+ * ExecuteJavaScript. Pages load from local files or the per-browser project
+ * directory provider when they declare a site root.
  *
  * GameMaker HTML5 runtimes used by some Wallpaper Engine projects walk
  * function.caller while formatting fatal errors, which throws on strict,
@@ -18,7 +18,8 @@
  */
 #pragma once
 
-static const char kVividWebBridgeJs[] = R"VIVID_JS(
+inline constexpr char kVividWebAudioMessage[] = "vivid.audio";
+inline constexpr char kVividWebBridgeJs[] = R"VIVID_JS(
 (function() {
     if (window.__vividWallpaperBridgeInstalled)
         return;
@@ -80,15 +81,14 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
 
     /* ---- audio visualization bridge (wallpaperRegisterAudioListener) ---- */
     var wallpaperAudioListenerValue = null;
-    var latestAudioFrame = new Array(128);
-    for (var sampleIndex = 0; sampleIndex < 128; sampleIndex++)
-        latestAudioFrame[sampleIndex] = 0;
+    var latestAudioFrame = new Float32Array(128);
 
     function flushAudioFrame() {
         if (typeof wallpaperAudioListenerValue !== 'function')
             return;
         try {
-            wallpaperAudioListenerValue(latestAudioFrame.slice());
+            // The public callback receives an ordinary, independently owned array.
+            wallpaperAudioListenerValue(Array.from(latestAudioFrame));
         } catch (error) {
             logBridgeError('wallpaperRegisterAudioListener', error);
         }
@@ -103,20 +103,19 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
         },
     });
 
-    window.__vividApplyAudioFrame = function(payload) {
-        latestAudioFrame = Array.isArray(payload) ? payload.slice(0, 128) : [];
-        while (latestAudioFrame.length < 128)
-            latestAudioFrame.push(0);
+    window.__vividApplyAudioFrame = function(buffer) {
+        latestAudioFrame = new Float32Array(buffer);
         flushAudioFrame();
     };
 
     /* ---- wallpaperPropertyListener bridge ---- */
     var bridgeState = {
-        userProperties: {},
+        userProperties: null,
         generalProperties: {},
         paused: false,
     };
     var wallpaperPropertyListenerValue = window.wallpaperPropertyListener;
+    var deliveredUserProperties = null;
     var bridgeCallbacksReady = document.readyState === 'complete';
     var bridgeReplayPending = false;
     var bridgeReplayScheduled = false;
@@ -139,7 +138,31 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
     }
 
     function flushUserProperties() {
-        safeInvokeListener(getPropertyListener(), 'applyUserProperties', [bridgeState.userProperties]);
+        var listener = getPropertyListener();
+        var current = bridgeState.userProperties;
+        if (!current || current === deliveredUserProperties ||
+            !listener || typeof listener.applyUserProperties !== 'function')
+            return;
+
+        // The controller sends snapshots. Listeners expect a full snapshot
+        // once, then just the edits; reapplying a setting can reload media
+        // or rebuild a canvas. Keep a private copy as pages annotate entries.
+        var previous = deliveredUserProperties;
+        var changes = {};
+        // Projects can initialize dependent components in enumeration order.
+        var keys = Object.keys(current).sort();
+        for (var i = 0; i < keys.length; i++) {
+            var name = keys[i];
+            var entry = current[name];
+            var old = previous && previous[name];
+            if (previous && (old === entry || (old && entry && typeof entry === 'object' &&
+                old.value === entry.value && old.text === entry.text)))
+                continue;
+            changes[name] = entry && typeof entry === 'object' ? Object.assign({}, entry) : entry;
+        }
+        deliveredUserProperties = current;
+        if (!previous || Object.keys(changes).length)
+            safeInvokeListener(listener, 'applyUserProperties', [changes]);
     }
 
     function flushGeneralProperties() {
@@ -208,13 +231,63 @@ static const char kVividWebBridgeJs[] = R"VIVID_JS(
             return wallpaperPropertyListenerValue;
         },
         set: function(value) {
+            if (wallpaperPropertyListenerValue !== value)
+                deliveredUserProperties = null;
             wallpaperPropertyListenerValue = value;
             scheduleBridgeReplay();
         },
     });
 
-    window.__vividApplyUserProperties = function(payload) {
-        bridgeState.userProperties = payload && typeof payload === 'object' ? payload : {};
+    // Direct launches and saved partial configurations can omit properties.
+    // Normalize the manifest once per document, keeping combo values typed.
+    var propertyDefaults = {};
+    function readPropertyDefaults(definitions) {
+        var defaults = {};
+        Object.keys(definitions).forEach(function(name) {
+            var property = definitions[name];
+            if (!property)
+                return;
+            var value = property.value;
+            switch (property.type) {
+            case 'bool':
+                value = typeof value === 'string' ? /^(true|1|on|yes)$/i.test(value.trim()) : !!value;
+                break;
+            case 'slider':
+                value = Number(value) || 0;
+                break;
+            case 'combo':
+                var options = property.options || [];
+                for (var i = 0; i < options.length; i++) {
+                    var option = options[i];
+                    if (String(option.value) === String(value)) {
+                        defaults[name] = {value: option.value, text: option.label || option.text || String(value)};
+                        return;
+                    }
+                }
+                break;
+            case 'file':
+            case 'directory':
+            case 'scenetexture':
+                value = String(value || '').trim().replace(/^\/+/, '');
+                break;
+            case 'color':
+                value = Array.isArray(value) ? value.join(' ') : String(value || '').trim();
+                break;
+            case 'textinput':
+                value = value == null ? '' : String(value);
+                break;
+            default:
+                return;
+            }
+            defaults[name] = {value: value};
+        });
+        return defaults;
+    }
+
+    window.__vividApplyUserProperties = function(payload, definitions) {
+        if (definitions)
+            propertyDefaults = readPropertyDefaults(definitions);
+        bridgeState.userProperties = Object.assign({}, propertyDefaults, payload);
         if (!bridgeCallbacksReady) {
             scheduleBridgeReplay();
             return;

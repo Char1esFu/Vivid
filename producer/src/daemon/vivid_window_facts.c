@@ -1,6 +1,5 @@
 #include "vivid_window_facts.h"
-
-#include <string.h>
+#include "vivid_json.h"
 
 static void
 window_fact_free(gpointer data)
@@ -23,65 +22,6 @@ mpris_player_fact_free(gpointer data)
 
     g_free(fact->name);
     g_free(fact);
-}
-
-static void
-session_facts_clear(VividSessionFacts* session)
-{
-    if (!session)
-        return;
-
-    if (session->mpris_players) {
-        g_ptr_array_unref(session->mpris_players);
-        session->mpris_players = NULL;
-    }
-    if (session->windows) {
-        g_ptr_array_unref(session->windows);
-        session->windows = NULL;
-    }
-    if (session->application_identifiers) {
-        g_ptr_array_unref(session->application_identifiers);
-        session->application_identifiers = NULL;
-    }
-
-    memset(session, 0, sizeof(*session));
-}
-
-static gboolean
-json_bool_member(JsonObject* object, const gchar* member)
-{
-    if (!object || !json_object_has_member(object, member))
-        return FALSE;
-    return json_object_get_boolean_member(object, member);
-}
-
-static const gchar*
-json_string_member(JsonObject* object, const gchar* member)
-{
-    if (!object || !json_object_has_member(object, member))
-        return NULL;
-    if (json_object_get_null_member(object, member))
-        return NULL;
-    return json_object_get_string_member(object, member);
-}
-
-static gint
-json_int_member(JsonObject* object, const gchar* member, gint fallback)
-{
-    if (!object || !json_object_has_member(object, member))
-        return fallback;
-    if (json_object_get_null_member(object, member))
-        return fallback;
-
-    JsonNode* node = json_object_get_member(object, member);
-    if (!node || !JSON_NODE_HOLDS_VALUE(node))
-        return fallback;
-
-    const GType value_type = json_node_get_value_type(node);
-    if (value_type == G_TYPE_INT64 || value_type == G_TYPE_DOUBLE)
-        return (gint)json_node_get_int(node);
-
-    return fallback;
 }
 
 static JsonObject*
@@ -139,37 +79,6 @@ lookup_output_id_for_monitor(const VividOutputIndexEntry* entries,
     return 0;
 }
 
-static gint
-output_facts_index_for_id(GArray* outputs, guint32 output_id)
-{
-    if (!outputs || output_id == 0)
-        return -1;
-
-    for (guint i = 0; i < outputs->len; i++) {
-        const VividOutputWindowFacts* entry =
-            &g_array_index(outputs, VividOutputWindowFacts, i);
-        if (entry->output_id == output_id)
-            return (gint)i;
-    }
-
-    return -1;
-}
-
-static void
-output_facts_set_flags(GArray* outputs, guint32 output_id, guint32 flags)
-{
-    const gint index = output_facts_index_for_id(outputs, output_id);
-    if (index < 0)
-        return;
-
-    VividOutputWindowFacts* entry =
-        &g_array_index(outputs, VividOutputWindowFacts, (guint)index);
-    entry->flags = flags & (VIVID_WINDOW_FLAG_NON_MINIMIZED |
-                            VIVID_WINDOW_FLAG_FOCUSED |
-                            VIVID_WINDOW_FLAG_MAXIMIZED |
-                            VIVID_WINDOW_FLAG_FULLSCREEN);
-}
-
 static gchar*
 normalize_identifier(const gchar* identifier)
 {
@@ -181,17 +90,14 @@ normalize_identifier(const gchar* identifier)
     if (!*normalized)
         return NULL;
 
-    return g_strdup(normalized);
+    return g_steal_pointer(&normalized);
 }
 
 static GPtrArray*
 parse_identifier_array(JsonArray* identifiers)
 {
-    GPtrArray* result = g_ptr_array_new_with_free_func(g_free);
-    if (!identifiers)
-        return result;
-
-    const guint length = json_array_get_length(identifiers);
+    const guint length = identifiers ? json_array_get_length(identifiers) : 0;
+    GPtrArray* result = g_ptr_array_new_full(length, g_free);
     for (guint i = 0; i < length; i++) {
         const gchar* identifier = json_array_get_string_element(identifiers, i);
         gchar* normalized = normalize_identifier(identifier);
@@ -214,7 +120,7 @@ parse_window_fact(JsonObject*                  window,
     fact->identifiers =
         parse_identifier_array(json_array_member_or_null(window, "identifiers"));
 
-    const gchar* display_key = json_string_member(window, "displayKey");
+    const gchar* display_key = vivid_json_get_string(window, "displayKey", NULL);
     if (display_key && *display_key) {
         fact->output_id =
             lookup_output_id_for_display_key(entries, n_entries, display_key);
@@ -222,12 +128,12 @@ parse_window_fact(JsonObject*                  window,
         fact->output_id =
             lookup_output_id_for_monitor(entries,
                                          n_entries,
-                                         json_int_member(window, "monitorIndex", -1));
+                                         vivid_json_get_int(window, "monitorIndex", -1));
     }
 
-    fact->focused = json_bool_member(window, "focused");
-    fact->maximized = json_bool_member(window, "maximized");
-    fact->fullscreen = json_bool_member(window, "fullscreen");
+    fact->focused = vivid_json_get_boolean(window, "focused", FALSE);
+    fact->maximized = vivid_json_get_boolean(window, "maximized", FALSE);
+    fact->fullscreen = vivid_json_get_boolean(window, "fullscreen", FALSE);
     return fact;
 }
 
@@ -235,35 +141,37 @@ static void
 parse_session_facts(JsonObject*                  session,
                     const VividOutputIndexEntry* entries,
                     guint                        n_entries,
+                    gboolean                     include_applications,
                     VividSessionFacts*           out_session)
 {
     if (!session || !out_session)
         return;
 
-    out_session->on_battery = json_bool_member(session, "onBattery");
-    out_session->mpris_playing = json_bool_member(session, "mprisPlaying");
+    out_session->on_battery = vivid_json_get_boolean(session, "onBattery", FALSE);
+    out_session->mpris_playing = vivid_json_get_boolean(session, "mprisPlaying", FALSE);
 
-    out_session->mpris_players =
-        g_ptr_array_new_with_free_func(mpris_player_fact_free);
+    /* The raw report remains available for replay when rules change. */
+    if (!include_applications)
+        return;
+
     JsonArray* players = json_array_member_or_null(session, "mprisPlayers");
     const guint player_count = players ? json_array_get_length(players) : 0;
+    out_session->mpris_players = g_ptr_array_new_full(player_count, mpris_player_fact_free);
     for (guint i = 0; i < player_count; i++) {
         JsonObject* player = json_array_get_object_element(players, i);
         if (!player)
             continue;
 
         VividMprisPlayerFact* fact = g_new0(VividMprisPlayerFact, 1);
-        const gchar* name = json_string_member(player, "name");
-        if (name && *name)
-            fact->name = g_strdup(name);
+        fact->name = normalize_identifier(vivid_json_get_string(player, "name", NULL));
         fact->playing =
-            g_strcmp0(json_string_member(player, "playbackStatus"), "Playing") == 0;
+            g_strcmp0(vivid_json_get_string(player, "playbackStatus", NULL), "Playing") == 0;
         g_ptr_array_add(out_session->mpris_players, fact);
     }
 
-    out_session->windows = g_ptr_array_new_with_free_func(window_fact_free);
     JsonArray* windows = json_array_member_or_null(session, "windows");
     const guint window_count = windows ? json_array_get_length(windows) : 0;
+    out_session->windows = g_ptr_array_new_full(window_count, window_fact_free);
     for (guint i = 0; i < window_count; i++) {
         VividWindowFact* window_fact =
             parse_window_fact(json_array_get_object_element(windows, i),
@@ -273,74 +181,38 @@ parse_session_facts(JsonObject*                  session,
             g_ptr_array_add(out_session->windows, window_fact);
     }
 
-    out_session->application_identifiers = g_ptr_array_new_with_free_func(g_free);
-    JsonArray* identifiers =
-        json_array_member_or_null(session, "applicationIdentifiers");
-    const guint identifier_count =
-        identifiers ? json_array_get_length(identifiers) : 0;
-    for (guint i = 0; i < identifier_count; i++) {
-        gchar* normalized =
-            normalize_identifier(json_array_get_string_element(identifiers, i));
-        if (normalized)
-            g_ptr_array_add(out_session->application_identifiers, normalized);
-    }
-}
-
-static void
-parse_display_flags(JsonObject*                  displays,
-                    GArray*                      outputs,
-                    const VividOutputIndexEntry* entries,
-                    guint                        n_entries)
-{
-    if (!displays || !outputs)
-        return;
-
-    GList* members = json_object_get_members(displays);
-    for (GList* iter = members; iter; iter = iter->next) {
-        const gchar* display_key = iter->data;
-        JsonObject* display = json_object_get_object_member(displays, display_key);
-        if (!display)
-            continue;
-
-        const guint32 output_id =
-            lookup_output_id_for_display_key(entries, n_entries, display_key);
-        if (output_id == 0)
-            continue;
-
-        const guint32 flags =
-            (guint32)json_int_member(display, "flags", 0);
-        output_facts_set_flags(outputs, output_id, flags);
-    }
-    g_list_free(members);
+    out_session->application_identifiers =
+        parse_identifier_array(json_array_member_or_null(session, "applicationIdentifiers"));
 }
 
 VividWindowFacts*
 vivid_window_facts_parse(JsonObject*                  payload,
                          const VividOutputIndexEntry* entries,
-                         guint                        n_entries)
+                         guint                        n_entries,
+                         gboolean                     include_applications)
 {
     if (!payload || !entries || n_entries == 0)
         return NULL;
 
     VividWindowFacts* facts = g_new0(VividWindowFacts, 1);
-    facts->outputs = g_array_new(FALSE, FALSE, sizeof(VividOutputWindowFacts));
+    facts->outputs = g_array_sized_new(FALSE, FALSE, sizeof(VividOutputWindowFacts), n_entries);
 
+    JsonObject* displays = json_object_member_or_null(payload, "displays");
+    const guint32 mask = VIVID_WINDOW_FLAG_NON_MINIMIZED | VIVID_WINDOW_FLAG_FOCUSED |
+        VIVID_WINDOW_FLAG_MAXIMIZED | VIVID_WINDOW_FLAG_FULLSCREEN;
     for (guint i = 0; i < n_entries; i++) {
+        const gchar* key = entries[i].display_key;
+        JsonObject* display = key && *key ? json_object_member_or_null(displays, key) : NULL;
         const VividOutputWindowFacts entry = {
             .output_id = entries[i].output_id,
-            .flags = 0,
+            .flags = vivid_json_get_int(display, "flags", 0) & mask,
         };
         g_array_append_val(facts->outputs, entry);
     }
 
     JsonObject* session = json_object_member_or_null(payload, "session");
     if (session)
-        parse_session_facts(session, entries, n_entries, &facts->session);
-
-    JsonObject* displays = json_object_member_or_null(payload, "displays");
-    if (displays)
-        parse_display_flags(displays, facts->outputs, entries, n_entries);
-
+        parse_session_facts(session, entries, n_entries, include_applications, &facts->session);
     return facts;
 }
 
@@ -352,7 +224,9 @@ vivid_window_facts_free(VividWindowFacts* facts)
 
     if (facts->outputs)
         g_array_free(facts->outputs, TRUE);
-    session_facts_clear(&facts->session);
+    g_clear_pointer(&facts->session.mpris_players, g_ptr_array_unref);
+    g_clear_pointer(&facts->session.windows, g_ptr_array_unref);
+    g_clear_pointer(&facts->session.application_identifiers, g_ptr_array_unref);
     g_free(facts);
 }
 

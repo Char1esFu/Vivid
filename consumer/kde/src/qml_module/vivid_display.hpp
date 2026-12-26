@@ -13,12 +13,15 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QMutex>
+#include <QOpenGLTextureBlitter>
 #include <QPoint>
 #include <QPointer>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QRectF>
+#include <QRunnable>
 #include <QSize>
+#include <QSharedPointer>
 #include <QSocketNotifier>
 #include <QString>
 #include <QStringList>
@@ -27,17 +30,33 @@
 #include <QVulkanInstance>
 #include <qqml.h>
 
+#include <memory>
+#include <span>
+
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <vulkan/vulkan.h>
 
 extern "C" {
-#include "vivid_kde_vulkan_backend.h"
-#include "vivid_kde_vulkan_blit.h"
+#include "vivid_egl_dmabuf.h"
+#include "vivid_vulkan_backend.h"
+#include "vivid_vulkan_blit.h"
 }
 
 #include "vivid_protocol_cpp.hpp"
+
+// Numeric frame metadata crosses the GUI/render thread handoff. Format
+// diagnostics only if a fence operation actually fails.
+struct VividFrameInfo {
+    uint64_t generation {};
+    uint64_t sequence {};
+    uint64_t targetTimeUsec {};
+    uint32_t outputId {};
+    uint32_t bufferIndex {};
+
+    QString description(const QString& reason = {}) const;
+};
 
 class VividDisplay : public QQuickItem {
     Q_OBJECT
@@ -91,6 +110,7 @@ public:
         Handshaking,
         Connected,
         Error,
+        GraphicsUnavailable,
     };
     Q_ENUM(ConnState)
 
@@ -165,7 +185,7 @@ public:
 
     void setMprisPlaybackFacts(const QJsonArray& players);
     bool sendMediaState(const QJsonObject& payload);
-    bool sendAudioSamples(const QVector<double>& samples, quint64 timeUsec);
+    bool sendAudioSamples(std::span<const float> samples, quint64 timeUsec);
 
     bool eventFilter(QObject* object, QEvent* event) override;
 
@@ -192,6 +212,7 @@ signals:
 
 protected:
     void     componentComplete() override;
+    void     releaseResources() override;
     QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) override;
 
 private slots:
@@ -203,18 +224,11 @@ private slots:
     void onSceneGraphInvalidated();
 
 private:
-    struct Plane {
-        int     fd { -1 };
-        quint32 stride { 0 };
-        quint32 offset { 0 };
-    };
-
     struct Buffer {
         quint32 index { 0 };
         quint64 size { 0 };
-        QVector<Plane> planes;
+        QVector<VividDmaBufPlaneInfo> planes;
         EGLImageKHR eglImage { EGL_NO_IMAGE_KHR };
-        EGLDisplay eglDisplay { EGL_NO_DISPLAY };
         GLuint glTexture { 0 };
         bool importAttempted { false };
         ww_vk_imported_image_t vkImage {};
@@ -229,9 +243,7 @@ private:
         quint32 fourcc { 0 };
         quint64 modifier { 0 };
         quint32 planesPerBuffer { 0 };
-        QString renderNode;
-        QString vendor;
-        QString pciAddress;
+        int drmFd { -1 };
         QString negotiatedPath;
         QString memorySource;
         QString memoryHint;
@@ -252,9 +264,15 @@ private:
         bool hasConfig { false };
         quint64 configGeneration { 0 };
         QVector<Buffer> buffers;
+        EGLDisplay eglDisplay { EGL_NO_DISPLAY };
+        bool eglFenceExport { false };
+        bool eglTexturesReady { false };
+        QSharedPointer<QOpenGLTextureBlitter> externalBlitter;
     };
 
-    struct FinalGpuCleanup {
+    struct FinalGpuCleanup final : QRunnable {
+        void run() override;
+
         QVector<Generation> generations;
         ww_vk_backend_t vkBackend {};
         ww_vk_blitter_t vkBlitter {};
@@ -287,33 +305,26 @@ private:
 
     struct PendingVulkanFrame {
         bool valid { false };
-        quint64 generation { 0 };
-        quint32 bufferIndex { 0 };
+        VividFrameInfo frame;
         /* Producer acquire sync_file, carried to the render thread unimported.
          * The blitter imports it into one of its ring semaphores right before
          * the copy is submitted, so a semaphore is never re-imported while a
          * previous copy still waits on it. */
         int acquireSyncFd { -1 };
         int releaseSyncobjFd { -1 };
-        QString renderNode;
-        QString releaseContext;
+        int drmFd { -1 };
     };
 
     struct PendingEglFrame {
         bool valid { false };
-        quint64 generation { 0 };
-        quint32 bufferIndex { 0 };
-        quint64 sequence { 0 };
+        VividFrameInfo frame;
         int acquireSyncFd { -1 };
-        QString acquireContext;
     };
 
     struct PendingEglRelease {
-        quint64 generation { 0 };
-        quint64 sequence { 0 };
+        VividFrameInfo frame;
         int syncobjFd { -1 };
-        QString renderNode;
-        QString context;
+        int drmFd { -1 };
     };
 
     QString effectiveSocketPath() const;
@@ -335,7 +346,7 @@ private:
     void sendHello();
     void sendConsumerCaps();
     void sendBindFailed(const Generation& generation, quint32 reason, const QString& message);
-    void sendRegisterOutput();
+    void sendOutputGeometry(quint16 opcode);
     void sendWindowState();
     QString displayKeyForScreenName(const QString& screenName) const;
     void sendPointerMotion(float x, float y, quint64 timeUsec);
@@ -359,21 +370,18 @@ private:
     void retireGenerationsForOutput(quint32 outputId, const QString& reason);
     void retireAllGenerations(const QString& reason);
     void queueGenerationResources(Generation& generation, const QString& reason);
-    void clearGenerations(bool destroyGlResources);
     void closeGenerationFds(Generation& generation);
     void destroyImportedResources(Generation& generation);
     static void destroyImportedResourcesWithBackend(Generation& generation,
                                                      ww_vk_backend_t* backend,
                                                      bool backendReady);
-    int drainPendingGenerationResources();
+    void drainPendingGenerationResources();
     void destroyRetiredResources();
     void destroyEglShadowResources();
-    FinalGpuCleanup* takeFinalGpuCleanup();
-    static bool destroyFinalGpuCleanup(FinalGpuCleanup* cleanup);
+    std::unique_ptr<FinalGpuCleanup> takeFinalGpuCleanup();
     bool ensureEglShadowResources(int width, int height);
     bool isCurrentGenerationIndex(qsizetype index) const;
-    bool importEglImage(Generation& generation, Buffer& buffer, EGLDisplay eglDisplay);
-    bool ensureBufferImported(Generation& generation, Buffer& buffer);
+    bool importEglPool(Generation& generation);
     bool ensureGenerationEglTextures(Generation& generation);
     bool ensureVulkanBufferImported(Generation& generation, Buffer& buffer);
     bool blitEglShadow(Generation& generation, Buffer& buffer);
@@ -466,7 +474,6 @@ private:
     int m_eglShadowHeight { 0 };
     bool m_eglShadowHasContent { false };
     quint64 m_eglShadowGeneration { 0 };
-    quint32 m_eglShadowBuffer { 0 };
     quint64 m_eglShadowSequence { 0 };
     VkInstance m_vkInstance { VK_NULL_HANDLE };
     VkPhysicalDevice m_vkPhysicalDevice { VK_NULL_HANDLE };

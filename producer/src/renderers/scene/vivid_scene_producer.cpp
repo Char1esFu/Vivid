@@ -30,7 +30,6 @@
 #include "Vulkan/include/Vulkan/VulkanExSwapchain.hpp"
 
 using vivid::scene::SceneProject;
-using vivid::scene::build_scene_audio_samples_from_variant;
 using vivid::scene::build_scene_media_state_from_json;
 using vivid::scene::configure_scene_wallpaper;
 using vivid::scene::ensure_scene_wallpaper;
@@ -46,7 +45,7 @@ namespace
 {
 
 constexpr const char* CACHE_DIR_NAME = "vivid_scene_producer";
-constexpr guint32     SCENE_DMABUF_FOURCC = DRM_FORMAT_ABGR8888;
+constexpr guint32     DEFAULT_SCENE_FOURCC = DRM_FORMAT_ABGR8888;
 constexpr guint32     SCENE_RELEASE_GATE_TIMEOUT_MSEC = 600u;
 constexpr gint64      SCENE_MISSED_FRAME_LOG_INTERVAL_USEC =
     2 * G_TIME_SPAN_SECOND;
@@ -58,57 +57,13 @@ constexpr gint64      SCENE_MISSED_FRAME_LOG_INTERVAL_USEC =
 const char* bool_to_string(bool value) { return value ? "true" : "false"; }
 
 struct SceneDmaBufRequest {
-    guint32 fourcc { SCENE_DMABUF_FOURCC };
+    guint32 fourcc { DEFAULT_SCENE_FOURCC };
     guint64 modifier { DRM_FORMAT_MOD_LINEAR };
     bool require_modifier { true };
     VividSceneProducerDmaBufMemoryPreference memory_preference {
         VIVID_SCENE_PRODUCER_DMABUF_MEMORY_HOST_VISIBLE
     };
 };
-
-bool scene_caps_contains_modifier(const VividSceneProducerDmaBufCaps* caps,
-                                  guint32                              fourcc,
-                                  guint64                              modifier)
-{
-    for (guint32 i = 0; i < caps->n_caps; i++) {
-        if (caps->caps[i].fourcc == fourcc && caps->caps[i].modifier == modifier)
-            return true;
-    }
-    return false;
-}
-
-void scene_caps_append(VividSceneProducerDmaBufCaps* caps,
-                       guint32                        fourcc,
-                       guint64                        modifier,
-                       guint32                        plane_count)
-{
-    if (!caps || caps->n_caps >= VIVID_SCENE_PRODUCER_DMABUF_MAX_CAPS ||
-        scene_caps_contains_modifier(caps, fourcc, modifier))
-        return;
-
-    caps->caps[caps->n_caps++] = {
-        .fourcc = fourcc,
-        .modifier = modifier,
-        .plane_count = plane_count,
-    };
-}
-
-bool gpu_device_runtime_equal(const VividGpuDevice& a, const VividGpuDevice& b)
-{
-    return std::strcmp(a.render_node, b.render_node) == 0 &&
-        std::strcmp(a.name, b.name) == 0 &&
-        std::strcmp(a.pci_address, b.pci_address) == 0 &&
-        a.vendor_id == b.vendor_id &&
-        a.drm_render_major == b.drm_render_major &&
-        a.drm_render_minor == b.drm_render_minor &&
-        std::memcmp(a.uuid, b.uuid, sizeof(a.uuid)) == 0 &&
-        std::memcmp(a.driver_uuid, b.driver_uuid, sizeof(a.driver_uuid)) == 0 &&
-        a.is_discrete == b.is_discrete &&
-        a.scene_dmabuf_n_caps == b.scene_dmabuf_n_caps &&
-        std::memcmp(a.scene_dmabuf_caps,
-                    b.scene_dmabuf_caps,
-                    sizeof(a.scene_dmabuf_caps[0]) * a.scene_dmabuf_n_caps) == 0;
-}
 
 } // namespace
 
@@ -120,12 +75,10 @@ struct _VividSceneProducer
     std::string user_properties_json;
     std::string media_state_json;
     std::string render_device { "auto" };
-    /*
-     * Member storage on purpose: RenderInitInfo.uuid is a std::span and
-     * SceneWallpaper::initVulkan() posts a copy of the init info to the
-     * renderer thread, so the bytes it points at must outlive this call.
-     */
+    // The render thread receives a copy of RenderInitInfo with non-owning
+    // spans. Keep both IDs alive and stable until that renderer shuts down.
     std::array<guint8, VIVID_GPU_DEVICE_UUID_BYTES> resolved_gpu_uuid {};
+    std::array<guint8, VIVID_GPU_DEVICE_UUID_BYTES> resolved_driver_uuid {};
     VividGpuDevice resolved_gpu {};
     bool resolved_gpu_valid { false };
     std::shared_ptr<wallpaper::WPSceneScriptMediaState> media_state {
@@ -136,7 +89,7 @@ struct _VividSceneProducer
     };
 
     bool scene_ready { false };
-    bool render_ready { false };
+    bool render_requested { false };
     bool playing { true };
     bool muted { false };
     double volume { 1.0 };
@@ -160,6 +113,7 @@ struct _VividSceneProducer
     bool release_gate_valid { false };
     VividSceneProducerFrameCallback frame_callback { nullptr };
     gpointer frame_callback_user_data { nullptr };
+    std::shared_ptr<wallpaper::SceneLoadErrorCallback> load_error_callback;
     bool logged_waiting_for_frame { false };
     guint64 missed_frame_count { 0 };
     gint64 last_missed_frame_summary_usec { 0 };
@@ -177,7 +131,7 @@ void reset_scene_runtime(VividSceneProducer* self) {
 
     self->scene.reset();
     self->scene_ready = false;
-    self->render_ready = false;
+    self->render_requested = false;
     self->width = 0;
     self->height = 0;
     self->render_scale = 1.0;
@@ -222,7 +176,7 @@ SceneDmaBufRequest normalize_scene_dmabuf_request(
     if (!request)
         return normalized;
 
-    normalized.fourcc = request->fourcc ? request->fourcc : SCENE_DMABUF_FOURCC;
+    normalized.fourcc = request->fourcc ? request->fourcc : DEFAULT_SCENE_FOURCC;
     normalized.modifier = request->require_modifier
         ? request->modifier
         : DRM_FORMAT_MOD_LINEAR;
@@ -481,7 +435,7 @@ vivid_scene_producer_configure(VividSceneProducer* self,
         self->render_device != next_render_device ||
         self->resolved_gpu_valid != next_resolved_gpu_valid ||
         (self->resolved_gpu_valid &&
-         !gpu_device_runtime_equal(self->resolved_gpu, next_resolved_gpu));
+         !vivid_gpu_device_runtime_equal(&self->resolved_gpu, &next_resolved_gpu));
 
     self->project = std::move(project);
     self->project_dir = project_dir ? project_dir : "";
@@ -541,6 +495,10 @@ vivid_scene_producer_configure(VividSceneProducer* self,
     scene_apply_frame_ready_callback(self);
 
     if (project_changed || !self->scene_ready) {
+        if (self->load_error_callback) {
+            self->scene->setPropertyObject(wallpaper::PROPERTY_LOAD_ERROR_CALLBACK,
+                                           self->load_error_callback);
+        }
         configure_scene_wallpaper(*self->scene,
                                   self->project,
                                   self->volume,
@@ -720,13 +678,13 @@ vivid_scene_producer_set_media_state_json(VividSceneProducer* self,
 }
 
 void
-vivid_scene_producer_set_audio_samples(VividSceneProducer* self,
-                                        GVariant*            audio_samples)
+vivid_scene_producer_set_audio_samples_f32(VividSceneProducer* self,
+                                           const gfloat* samples,
+                                           guint32 count)
 {
     g_return_if_fail(self != nullptr);
 
-    self->audio_samples =
-        build_scene_audio_samples_from_variant(audio_samples, "producer-runtime");
+    self->audio_samples = std::make_shared<std::vector<float>>(samples, samples + count);
 
     if (self->scene)
         sync_scene_audio_samples(*self->scene, self->audio_samples);
@@ -747,6 +705,17 @@ vivid_scene_producer_set_release_gate(VividSceneProducer*          self,
         self->release_gate_valid = false;
     }
     scene_apply_release_gate_callback(self);
+}
+
+void
+vivid_scene_producer_set_load_error_callback(VividSceneProducer* self,
+                                             VividSceneLoadErrorCallback callback,
+                                             gpointer user_data)
+{
+    self->load_error_callback = std::make_shared<wallpaper::SceneLoadErrorCallback>(
+        [callback, user_data](const std::string& message) {
+            callback(message.c_str(), user_data);
+        });
 }
 
 void
@@ -775,10 +744,14 @@ vivid_scene_producer_query_dmabuf_caps(VividSceneProducer*           self,
     }
 
     for (guint32 i = 0; i < self->resolved_gpu.scene_dmabuf_n_caps; i++) {
-        const VividGpuDmaBufFormatCap& cap = self->resolved_gpu.scene_dmabuf_caps[i];
-        scene_caps_append(out_caps, cap.fourcc, cap.modifier, cap.plane_count);
+        if (out_caps->n_caps == VIVID_SCENE_PRODUCER_DMABUF_MAX_CAPS)
+            break;
+        const auto& cap = self->resolved_gpu.scene_dmabuf_caps[i];
+        out_caps->caps[out_caps->n_caps++] = {
+            .fourcc = cap.fourcc, .modifier = cap.modifier, .plane_count = cap.plane_count
+        };
     }
-    out_caps->memory_preference = self->resolved_gpu.scene_dmabuf_n_caps > 1
+    out_caps->memory_preference = vivid_gpu_device_has_scene_modifiers(&self->resolved_gpu)
         ? VIVID_SCENE_PRODUCER_DMABUF_MEMORY_DEVICE_LOCAL
         : VIVID_SCENE_PRODUCER_DMABUF_MEMORY_HOST_VISIBLE;
     LOG_INFO("VividSceneProducer: publishing %u GPU-filtered DMA-BUF capabilities "
@@ -817,53 +790,37 @@ vivid_scene_producer_prepare_buffers_with_request(
     height = std::clamp(height, 1u, 8192u);
     render_scale = std::max(1.0, static_cast<double>(render_scale));
     const SceneDmaBufRequest dmabuf_request = normalize_scene_dmabuf_request(request);
-    if (dmabuf_request.fourcc != SCENE_DMABUF_FOURCC) {
-        g_warning("VividSceneProducer: unsupported requested DMA-BUF fourcc=0x%08x "
-                  "scene-fourcc=0x%08x",
-                  dmabuf_request.fourcc,
-                  SCENE_DMABUF_FOURCC);
+    if (!self->resolved_gpu_valid || (request && request->plane_count > 1) ||
+        !vivid_gpu_device_supports_scene_dmabuf(&self->resolved_gpu,
+                                                dmabuf_request.fourcc,
+                                                dmabuf_request.modifier)) {
+        g_warning("VividSceneProducer: unsupported DMA-BUF fourcc=0x%08x "
+                  "modifier=0x%016" G_GINT64_MODIFIER "x on %s",
+                  dmabuf_request.fourcc, dmabuf_request.modifier, self->render_device.c_str());
         self->last_dmabuf_prepare_status =
             VIVID_SCENE_PRODUCER_DMABUF_PREPARE_UNSUPPORTED;
         return FALSE;
     }
 
     const bool output_extent_changed =
-        self->render_ready &&
+        self->render_requested &&
         scene_output_extent_changed(self, width, height);
     const bool dmabuf_contract_changed =
-        self->render_ready &&
+        self->render_requested &&
         !scene_dmabuf_requests_equal(self->dmabuf_request, dmabuf_request);
 
-    if (!self->render_ready) {
-        if (!self->resolved_gpu_valid) {
-            g_warning("VividSceneProducer: no resolved Vulkan GPU for render-device='%s'",
-                      self->render_device.c_str());
-            self->last_dmabuf_prepare_status =
-                VIVID_SCENE_PRODUCER_DMABUF_PREPARE_UNSUPPORTED;
-            return FALSE;
-        }
+    if (!self->render_requested) {
         const VividGpuDevice& gpu_device = self->resolved_gpu;
-        memcpy(self->resolved_gpu_uuid.data(),
-               gpu_device.uuid,
-               VIVID_GPU_DEVICE_UUID_BYTES);
-        const VividGpuDecoderRoute decoder_route =
-            vivid_gpu_decoder_route_for_vendor(gpu_device.vendor_id);
 
         wallpaper::RenderInitInfo info {};
         info.offscreen = true;
         info.export_mode = wallpaper::ExternalFrameExportMode::DMA_BUF;
-        /*
-         * The deviceUUID pins the exact physical device; the submodule's
-         * preference heuristic never runs when a uuid is provided. The decoder
-         * route only steers videotexture decoding inside the scene.
-         */
-        info.uuid = std::span<const std::uint8_t>(self->resolved_gpu_uuid.data(),
-                                                  self->resolved_gpu_uuid.size());
-        info.device_preference = wallpaper::VulkanDevicePreference::Default;
-        info.video_texture_decoder_route =
-            decoder_route == VIVID_GPU_DECODER_ROUTE_NVIDIA
-                ? wallpaper::VideoTextureDecoderRoute::Nvidia
-                : wallpaper::VideoTextureDecoderRoute::Va;
+        // Multiple Vulkan drivers can expose the same physical device. Keep
+        // the scene on the driver that negotiated the DMA-BUF formats.
+        self->resolved_gpu_uuid = std::to_array(gpu_device.uuid);
+        self->resolved_driver_uuid = std::to_array(gpu_device.driver_uuid);
+        info.uuid = self->resolved_gpu_uuid;
+        info.driver_uuid = self->resolved_driver_uuid;
         info.render_node = gpu_device.render_node;
         const bool explicit_non_linear_modifier =
             dmabuf_request.require_modifier &&
@@ -881,65 +838,20 @@ vivid_scene_producer_prepare_buffers_with_request(
         info.width = static_cast<uint16_t>(width);
         info.height = static_cast<uint16_t>(height);
         info.render_scale = render_scale;
-        info.ex_swapchain_factory =
-            [width,
-             height,
-             tiling = info.offscreen_tiling,
-             export_mode = info.export_mode,
-             fourcc = info.export_drm_fourcc,
-             modifiers = info.export_drm_modifiers,
-             memory_preference = info.export_memory_preference](const wallpaper::RenderInitInfo::ExSwapchainHandles& handles)
-                -> std::unique_ptr<wallpaper::vulkan::VulkanExSwapchain> {
-            if (!handles.renderer_device) {
-                g_warning("VividSceneProducer: common route factory got no renderer device");
-                return nullptr;
-            }
 
-            /*
-             * This is the Vivid equivalent of waywallen's ex_swapchain_factory
-             * hook. The scene renderer and the direct-video decoder are peers:
-             * both publish into a producer route, while the route owns the
-             * exported slots seen by the display protocol. Today the local route
-             * still creates renderer-compatible DMA-BUF images through the
-             * renderer Device. The raw Vulkan handles remain in the factory
-             * contract so a bridge/pool implementation can replace this local
-             * allocator without changing scene producer ownership.
-             */
-            auto swapchain = wallpaper::vulkan::CreateExSwapchain(
-                *handles.renderer_device,
-                width,
-                height,
-                tiling == wallpaper::TexTiling::OPTIMAL
-                    ? VK_IMAGE_TILING_OPTIMAL
-                    : VK_IMAGE_TILING_LINEAR,
-                export_mode,
-                fourcc,
-                modifiers,
-                memory_preference);
-            return swapchain;
-        };
-        info.redraw_callback = []() {
-            /*
-             * The display protocol has its own frame tick. The callback only
-             * tells toolkit paintables to invalidate; producer mode polls the
-             * offscreen swapchain directly, so no GLib source is needed here.
-             */
-        };
-
-        LOG_INFO("VividSceneProducer: initVulkan offscreen DMA-BUF %ux%u render-scale=%.3f fourcc=0x%x device=%s (%s) decoder-route=%s",
+        LOG_INFO("VividSceneProducer: initVulkan offscreen DMA-BUF %ux%u render-scale=%.3f fourcc=0x%x device=%s (%s)",
                   width,
                   height,
                   render_scale,
-                  SCENE_DMABUF_FOURCC,
+                  dmabuf_request.fourcc,
                   gpu_device.name,
-                  gpu_device.render_node[0] ? gpu_device.render_node : "unknown-node",
-                  vivid_gpu_decoder_route_name(decoder_route));
+                  gpu_device.render_node[0] ? gpu_device.render_node : "unknown-node");
         self->scene->initVulkan(info);
         self->width = width;
         self->height = height;
         self->render_scale = render_scale;
         self->dmabuf_request = dmabuf_request;
-        self->render_ready = true;
+        self->render_requested = true;
         self->logged_waiting_for_swapchain = false;
         self->logged_swapchain_type_mismatch = false;
         self->logged_empty_swapchain_handles = false;
@@ -951,6 +863,10 @@ vivid_scene_producer_prepare_buffers_with_request(
 
     auto* base_swapchain = self->scene->exSwapchain();
     if (!base_swapchain) {
+        if (self->scene->vulkanInitFailed()) {
+            self->last_dmabuf_prepare_status = VIVID_SCENE_PRODUCER_DMABUF_PREPARE_UNSUPPORTED;
+            return FALSE;
+        }
         if (!self->logged_waiting_for_swapchain) {
             /*
              * SceneWallpaper::initVulkan() posts initialization to the renderer
@@ -1074,13 +990,12 @@ vivid_scene_producer_prepare_buffers_with_request(
     DmabufBufferSetView route_set;
     route_set.width = width;
     route_set.height = height;
-    route_set.fourcc = SCENE_DMABUF_FOURCC;
+    route_set.fourcc = dmabuf_request.fourcc;
     route_set.modifier = wallpaper::ExHandle::INVALID_DRM_MODIFIER;
     route_set.premultiplied = FALSE;
 
     for (const auto& frame : handles) {
-        if (!frame.isDmabuf() || frame.n_planes == 0 ||
-            frame.n_planes > vivid::producer::kFrameRouteMaxPlanes) {
+        if (!frame.isDmabuf() || frame.n_planes != 1 || frame.drm_fourcc != route_set.fourcc) {
             g_warning("VividSceneProducer: exported frame id=%d is not a "
                       "supported DMA-BUF frame type=%d is-dmabuf=%s size=%dx%d "
                       "fourcc=0x%x modifier=0x%016" G_GINT64_MODIFIER
@@ -1224,10 +1139,10 @@ vivid_scene_producer_next_frame(VividSceneProducer*      self,
     memset(out_frame, 0, sizeof(*out_frame));
     out_frame->acquire_sync_fd = -1;
 
-    if (!self->render_ready || !self->scene || !self->scene->exSwapchain())
-        return FALSE;
+    auto* swapchain = self->scene ? self->scene->exSwapchain() : nullptr;
+    if (!swapchain) return FALSE;
 
-    auto* frame = self->scene->exSwapchain()->eatFrame();
+    auto* frame = swapchain->eatFrame();
     if (!frame) {
         scene_note_missing_frame(self);
         return FALSE;
@@ -1236,14 +1151,14 @@ vivid_scene_producer_next_frame(VividSceneProducer*      self,
     self->frame_route.write_ready_frame(static_cast<guint32>(frame->id()),
                                         frame->id(),
                                         *out_frame);
-    out_frame->render_sequence = self->scene->exSwapchain()->presentedSequence();
+    out_frame->render_sequence = swapchain->presentedSequence();
     /*
      * Pipelined offscreen rendering publishes the slot before its GPU work has
      * completed and stashes the exported acquire sync-file with the slot. When
      * the renderer fell back to synchronous fence waits this stays -1 and the
      * worker substitutes a pre-signaled fence.
      */
-    out_frame->acquire_sync_fd = self->scene->exSwapchain()->takeAcquireFd(
+    out_frame->acquire_sync_fd = swapchain->takeAcquireFd(
         static_cast<std::size_t>(frame->id()));
     return TRUE;
 }

@@ -10,7 +10,6 @@
 #include <wayland-client.h>
 
 #define VIVID_WAYLAND_MAX_OUTPUTS 16
-#define VIVID_WAYLAND_MAX_GENERATIONS 8
 #define VIVID_WAYLAND_MAX_BUFFERS 8
 #define VIVID_WAYLAND_RECONNECT_INITIAL_MS 1200u
 #define VIVID_WAYLAND_RECONNECT_MAX_MS 30000u
@@ -41,7 +40,7 @@ typedef struct {
     uint32_t index;
     uint64_t size;
     uint32_t n_planes;
-    VividWaylandDmaBufPlane planes[VIVID_DISPLAY_DMABUF_MAX_PLANES];
+    VividDmaBufPlaneInfo planes[VIVID_DISPLAY_DMABUF_MAX_PLANES];
     EGLImageKHR egl_image;
     GLuint gl_texture;
     bool import_attempted;
@@ -55,11 +54,12 @@ typedef struct {
     uint32_t fourcc;
     uint64_t modifier;
     uint32_t planes_per_buffer;
-    char render_node[128];
+    int drm_fd;
     char presentation_path[64];
     bool premultiplied;
-    bool retired;
     bool has_config;
+    VividWaylandLayout layout;
+    GLenum texture_target;
     uint32_t n_buffers;
     VividWaylandBoundBuffer buffers[VIVID_WAYLAND_MAX_BUFFERS];
 } VividWaylandGeneration;
@@ -85,7 +85,6 @@ typedef struct VividWaylandOutput {
     int32_t refresh_mhz;
     int32_t scale_int;
     uint32_t fractional_120;
-    int32_t transform;
     char name[64];
     char description[256];
     bool have_geometry;
@@ -95,6 +94,7 @@ typedef struct VividWaylandOutput {
     bool wl_done;
     bool configured;
     bool registered;
+    bool showing_wallpaper;
     bool layer_closed;
     bool destroyed;
 
@@ -106,17 +106,12 @@ typedef struct VividWaylandOutput {
     uint32_t monitor_index;
     uint32_t producer_output_id;
 
-    VividWaylandGeneration generations[VIVID_WAYLAND_MAX_GENERATIONS];
-    uint32_t n_generations;
-    VividWaylandRect source;
-    VividWaylandRect dest;
-    float clear_color[4];
-
+    /* BIND_BUFFERS replaces the entire pool. The pending slot belongs to
+     * this generation and must be returned before the next pool takes over. */
+    VividWaylandGeneration generation;
+    VividWaylandBoundBuffer* pending_buffer;
     int pending_acquire_fd;
     int pending_release_fd;
-    uint64_t pending_generation;
-    uint32_t pending_buffer;
-    bool pending_frame;
 
     /*
      * Producer DMA-BUF shadow-copy is independent of compositor vsync.
@@ -189,14 +184,15 @@ void vivid_wayland_app_finish(VividWaylandApp* app);
 
 void vivid_wayland_app_request_stop(VividWaylandApp* app);
 void vivid_wayland_output_present(VividWaylandOutput* output);
+void vivid_wayland_output_clear(VividWaylandOutput* output);
 void vivid_wayland_output_ensure_egl(VividWaylandOutput* output);
 void vivid_wayland_output_destroy_layer(VividWaylandOutput* output);
 VividWaylandOutput* vivid_wayland_app_find_output_by_producer_id(VividWaylandApp* app,
                                                                  uint32_t output_id);
 VividWaylandOutput* vivid_wayland_app_find_output_by_consumer_id(VividWaylandApp* app,
                                                                  uint32_t consumer_id);
-void vivid_wayland_output_retire_generations(VividWaylandOutput* output, const char* reason);
-void vivid_wayland_output_retire_generation(VividWaylandOutput* output, uint64_t generation);
+void vivid_wayland_output_discard_frame(VividWaylandOutput* output, const char* reason);
+void vivid_wayland_output_retire_generation(VividWaylandOutput* output, const char* reason);
 
 bool vivid_wayland_producer_connect(VividWaylandApp* app);
 void vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect);

@@ -8,43 +8,22 @@
 #pragma once
 
 #include "../../graphics/vivid_gpu_devices.h"
-#include "../../renderer_api/vivid_renderer_release_gate.h"
+#include "../../renderer_api/vivid_producer_buffer.h"
 
 #include <glib.h>
 
 G_BEGIN_DECLS
 
-#define VIVID_VIDEO_PRODUCER_MAX_PLANES 4u
-#define VIVID_VIDEO_PRODUCER_MAX_BUFFERS 3u
+#define VIVID_VIDEO_PRODUCER_MAX_PLANES VIVID_PRODUCER_MAX_PLANES
+#define VIVID_VIDEO_PRODUCER_MAX_BUFFERS VIVID_PRODUCER_MAX_BUFFERS
 #define VIVID_VIDEO_PRODUCER_DMABUF_MAX_CAPS 64u
+#define VIVID_VIDEO_SAMPLE_TIMEOUT_USEC (1500 * G_TIME_SPAN_MILLISECOND)
 
 typedef struct _VividVideoProducer VividVideoProducer;
 
-typedef struct
-{
-    gint    fd;
-    guint32 stride;
-    guint32 offset;
-} VividVideoProducerPlane;
-
-typedef struct
-{
-    guint32 index;
-    guint64 size;
-    guint32 n_planes;
-    VividVideoProducerPlane planes[VIVID_VIDEO_PRODUCER_MAX_PLANES];
-} VividVideoProducerBuffer;
-
-typedef struct
-{
-    guint32 width;
-    guint32 height;
-    guint32 fourcc;
-    guint64 modifier;
-    gboolean premultiplied;
-    guint32 n_buffers;
-    VividVideoProducerBuffer buffers[VIVID_VIDEO_PRODUCER_MAX_BUFFERS];
-} VividVideoProducerBufferSet;
+typedef VividProducerPlane VividVideoProducerPlane;
+typedef VividProducerBuffer VividVideoProducerBuffer;
+typedef VividProducerBufferSet VividVideoProducerBufferSet;
 
 typedef enum
 {
@@ -102,13 +81,11 @@ void vivid_video_producer_set_audio_state(VividVideoProducer* self,
                                            gdouble              volume);
 void vivid_video_producer_set_playing(VividVideoProducer* self, gboolean playing);
 void vivid_video_producer_set_looping(VividVideoProducer* self, gboolean looping);
-void vivid_video_producer_set_release_gate(VividVideoProducer*          self,
-                                            const VividRendererReleaseGate* gate);
 
 /*
- * Invoked from GStreamer streaming threads whenever the appsink queued a new
- * decoded sample (or the paused preroll frame). The callback must only wake
- * the relay thread and return; the sample is pulled later by next_frame().
+ * Invoked by GStreamer when a sample, paused preroll or pipeline message
+ * is ready. Only wake the relay here. next_frame() drains the notifications
+ * and handles any seek or decoder change on the relay thread.
  */
 typedef void (*VividVideoProducerFrameCallback)(gpointer user_data);
 void vivid_video_producer_set_frame_callback(
@@ -133,6 +110,9 @@ gboolean vivid_video_producer_prepare_buffers_with_request(
     gdouble                                render_scale,
     const VividVideoProducerDmaBufRequest* request,
     VividVideoProducerBufferSet*           out_set);
+/* The frame thread waits for this slot before pulling the latest sample.
+ * Only a successful upload advances the ring. */
+guint32 vivid_video_producer_upload_slot(const VividVideoProducer* self);
 gboolean vivid_video_producer_next_frame(VividVideoProducer*      self,
                                           VividVideoProducerFrame* out_frame);
 void vivid_video_producer_buffer_set_clear(VividVideoProducerBufferSet* set);

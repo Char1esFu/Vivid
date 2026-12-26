@@ -2,6 +2,7 @@
 
 #include "vivid_wayland_app.h"
 
+#include "vivid_drm_sync.h"
 #include "vivid_wayland_log.h"
 #include "vivid_wayland_util.h"
 
@@ -269,10 +270,13 @@ output_payload(const VividWaylandOutput* output, uint32_t layout_count, bool is_
                            is_update ? VIVID_JSON_UPDATE_OUTPUT_SCALE
                                      : VIVID_JSON_REGISTER_OUTPUT_SCALE,
                            json_object_new_double(scale));
+    /* The compositor applies wl_output.transform to the layer surface. Its
+     * configured dimensions already describe the upright surface, so only
+     * SET_CONFIG can add a wallpaper transform in those coordinates. */
     json_object_object_add(object,
                            is_update ? VIVID_JSON_UPDATE_OUTPUT_TRANSFORM
                                      : VIVID_JSON_REGISTER_OUTPUT_TRANSFORM,
-                           json_object_new_string(vivid_wayland_transform_string(output->transform)));
+                           json_object_new_string("normal"));
     json_object_object_add(object,
                            is_update ? VIVID_JSON_UPDATE_OUTPUT_REFRESH_RATE_MHZ
                                      : VIVID_JSON_REGISTER_OUTPUT_REFRESH_RATE_MHZ,
@@ -478,6 +482,7 @@ close_generation_fds(VividWaylandGeneration* generation)
 {
     if (!generation)
         return;
+    vivid_wayland_close_fd(&generation->drm_fd);
     /*
      * Scan every slot rather than only generation->n_buffers. The buffer being
      * decoded can already own one or more stolen SCM_RIGHTS descriptors before
@@ -489,18 +494,6 @@ close_generation_fds(VividWaylandGeneration* generation)
             vivid_wayland_close_fd(&buffer->planes[p].fd);
         buffer->n_planes = 0;
     }
-}
-
-static VividWaylandGeneration*
-find_generation(VividWaylandOutput* output, uint64_t id)
-{
-    if (!output)
-        return NULL;
-    for (uint32_t i = 0; i < output->n_generations; i++) {
-        if (output->generations[i].id == id)
-            return &output->generations[i];
-    }
-    return NULL;
 }
 
 static VividWaylandBoundBuffer*
@@ -536,6 +529,8 @@ handle_output_accepted(VividWaylandApp* app, json_object* object)
         return;
     }
     output->producer_output_id = output_id;
+    if (!json_bool_default(object, VIVID_JSON_OUTPUT_ACCEPTED_ACTIVE, true))
+        vivid_wayland_output_clear(output);
     vivid_wayland_log("output accepted consumer=%u output=%u name=%s",
                       consumer_id,
                       output_id,
@@ -559,8 +554,7 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
         return;
     }
 
-    VividWaylandGeneration generation;
-    memset(&generation, 0, sizeof(generation));
+    VividWaylandGeneration generation = { .drm_fd = -1 };
     generation.output_id = output_id;
     generation.id = json_u64(object, VIVID_JSON_BIND_BUFFERS_GENERATION, 0);
     generation.width = (int32_t)json_u32(object, VIVID_JSON_BIND_BUFFERS_WIDTH, 0);
@@ -569,14 +563,9 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
     generation.modifier = json_u64(object, VIVID_JSON_BIND_BUFFERS_MODIFIER,
                                    VIVID_WAYLAND_DRM_FORMAT_MOD_INVALID);
     generation.planes_per_buffer = json_u32(object, VIVID_JSON_BIND_BUFFERS_PLANES_PER_BUFFER, 0);
-    vivid_wayland_strlcpy(generation.render_node,
-                          json_str(object, VIVID_JSON_BIND_BUFFERS_PRODUCER_RENDER_NODE, ""),
-                          sizeof(generation.render_node));
-    if (!generation.render_node[0]) {
-        vivid_wayland_strlcpy(generation.render_node,
-                              json_str(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE, ""),
-                              sizeof(generation.render_node));
-    }
+    const char* render_node = json_str(object, VIVID_JSON_BIND_BUFFERS_PRODUCER_RENDER_NODE, "");
+    if (!*render_node)
+        render_node = json_str(object, VIVID_JSON_BIND_BUFFERS_RENDER_NODE, "");
     vivid_wayland_strlcpy(generation.presentation_path,
                           json_str(object, VIVID_JSON_BIND_BUFFERS_PRESENTATION_PATH, ""),
                           sizeof(generation.presentation_path));
@@ -609,7 +598,8 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
         vivid_wayland_producer_send_bind_failed(app, &generation, 1, message);
         return;
     }
-    if (!vivid_wayland_release_syncobj_supported(generation.render_node, "bind-buffers")) {
+    generation.drm_fd = vivid_drm_sync_open(render_node);
+    if (generation.drm_fd < 0) {
         close_recv_fds(state);
         vivid_wayland_producer_send_bind_failed(
             app, &generation, 1, "producer render node cannot import and signal release syncobjs");
@@ -674,15 +664,8 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
      * BIND_BUFFERS transactional from the output's point of view: rejecting a
      * malformed replacement cannot blank an otherwise usable wallpaper.
      */
-    vivid_wayland_output_retire_generations(output, "bind-replaced");
-    if (output->n_generations >= VIVID_WAYLAND_MAX_GENERATIONS)
-        vivid_wayland_output_retire_generations(output, "generation-overflow");
-    if (output->n_generations >= VIVID_WAYLAND_MAX_GENERATIONS) {
-        close_generation_fds(&generation);
-        vivid_wayland_producer_send_bind_failed(app, &generation, 3, "too many live generations");
-        return;
-    }
-    output->generations[output->n_generations++] = generation;
+    vivid_wayland_output_retire_generation(output, "bind-replaced");
+    output->generation = generation;
     vivid_wayland_log(
         "bound output=%u generation=%llu size=%dx%d fourcc=0x%08x modifier=0x%016llx "
         "planes=%u buffers=%u presentation=%s producer-render-node=%s",
@@ -695,7 +678,31 @@ handle_bind_buffers(VividWaylandApp* app, json_object* object, VividDisplayRecvS
         generation.planes_per_buffer,
         generation.n_buffers,
         generation.presentation_path,
-        generation.render_node[0] ? generation.render_node : "(unknown)");
+        render_node);
+}
+
+static uint32_t
+config_transform(const char* name)
+{
+    static const char* const names[] = {
+        "normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270",
+    };
+    for (uint32_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(name, names[i]) == 0)
+            return i;
+    }
+    return 0;
+}
+
+static VividWaylandRect
+config_rect(json_object* object)
+{
+    return (VividWaylandRect) {
+        .x = json_member_double(object, "x", 0.0),
+        .y = json_member_double(object, "y", 0.0),
+        .w = json_member_double(object, "width", 0.0),
+        .h = json_member_double(object, "height", 0.0),
+    };
 }
 
 static void
@@ -708,22 +715,15 @@ handle_set_config(VividWaylandApp* app, json_object* object)
         vivid_wayland_warn("SET_CONFIG for unknown output=%u", output_id);
         return;
     }
-    /* Inactive configuration is sent after UNBIND has retired the pool. It has
-     * no live generation whose source and destination rectangles can be set. */
-    if (!json_bool_default(object, VIVID_JSON_SET_CONFIG_ACTIVE, true))
+    /* Keep the last frame across pool replacement. Explicit deactivation
+     * ends presentation even if UNBIND has already retired the generation. */
+    if (!json_bool_default(object, VIVID_JSON_SET_CONFIG_ACTIVE, true)) {
+        vivid_wayland_output_clear(output);
         return;
-
-    VividWaylandGeneration* generation = generation_id ? find_generation(output, generation_id)
-                                                       : NULL;
-    if (!generation) {
-        for (uint32_t i = output->n_generations; i > 0; i--) {
-            if (!output->generations[i - 1].retired && !output->generations[i - 1].has_config) {
-                generation = &output->generations[i - 1];
-                break;
-            }
-        }
     }
-    if (!generation) {
+
+    VividWaylandGeneration* generation = &output->generation;
+    if (!generation->id || (generation_id && generation_id != generation->id)) {
         vivid_wayland_warn("SET_CONFIG unknown generation=%llu output=%u",
                            (unsigned long long)generation_id,
                            output_id);
@@ -737,23 +737,16 @@ handle_set_config(VividWaylandApp* app, json_object* object)
     json_object_object_get_ex(object, VIVID_JSON_SET_CONFIG_DESTINATION, &dest);
     json_object_object_get_ex(object, VIVID_JSON_SET_CONFIG_CLEAR_COLOR, &clear);
 
-    output->source.x = json_member_double(source, "x", 0.0);
-    output->source.y = json_member_double(source, "y", 0.0);
-    output->source.w = json_member_double(source, "width", 0.0);
-    output->source.h = json_member_double(source, "height", 0.0);
-    output->dest.x = json_member_double(dest, "x", 0.0);
-    output->dest.y = json_member_double(dest, "y", 0.0);
-    output->dest.w = json_member_double(dest, "width", 0.0);
-    output->dest.h = json_member_double(dest, "height", 0.0);
-    output->clear_color[0] = 0.0f;
-    output->clear_color[1] = 0.0f;
-    output->clear_color[2] = 0.0f;
-    output->clear_color[3] = 1.0f;
+    generation->layout = (VividWaylandLayout) {
+        .source = config_rect(source),
+        .dest = config_rect(dest),
+        .transform = config_transform(json_str(object, VIVID_JSON_SET_CONFIG_TRANSFORM, "normal")),
+        .clear_color = { 0.0f, 0.0f, 0.0f, 1.0f },
+    };
     if (clear && json_object_array_length(clear) >= 4) {
-        output->clear_color[0] = (float)json_object_get_double(json_object_array_get_idx(clear, 0));
-        output->clear_color[1] = (float)json_object_get_double(json_object_array_get_idx(clear, 1));
-        output->clear_color[2] = (float)json_object_get_double(json_object_array_get_idx(clear, 2));
-        output->clear_color[3] = (float)json_object_get_double(json_object_array_get_idx(clear, 3));
+        for (size_t i = 0; i < 4; i++)
+            generation->layout.clear_color[i] =
+                (float)json_object_get_double(json_object_array_get_idx(clear, i));
     }
     generation->has_config = true;
 }
@@ -790,11 +783,12 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
     }
 
     VividWaylandOutput* output = vivid_wayland_app_find_output_by_producer_id(app, output_id);
-    VividWaylandGeneration* generation = output ? find_generation(output, generation_id) : NULL;
+    VividWaylandGeneration* generation =
+        output && output->generation.id == generation_id ? &output->generation : NULL;
     VividWaylandBoundBuffer* buffer = find_buffer(generation, buffer_index);
-    if (!output || !generation || generation->retired || !buffer) {
+    if (!buffer) {
         if (generation)
-            vivid_wayland_signal_release_syncobj(generation->render_node, release_fd,
+            vivid_wayland_signal_release_syncobj(generation->drm_fd, release_fd,
                                                  "unknown-or-retired-generation");
         vivid_wayland_close_fd(&acquire_fd);
         vivid_wayland_close_fd(&release_fd);
@@ -804,24 +798,16 @@ handle_frame_ready(VividWaylandApp* app, const uint8_t* body, size_t body_len,
         vivid_wayland_warn("FRAME_READY rejected before SET_CONFIG output=%u generation=%llu",
                            output_id,
                            (unsigned long long)generation_id);
-        vivid_wayland_signal_release_syncobj(generation->render_node, release_fd, "pending-config");
+        vivid_wayland_signal_release_syncobj(generation->drm_fd, release_fd, "pending-config");
         vivid_wayland_close_fd(&acquire_fd);
         vivid_wayland_close_fd(&release_fd);
         return;
     }
 
-    if (output->pending_frame) {
-        vivid_wayland_signal_release_syncobj(generation->render_node, output->pending_release_fd,
-                                             "superseded");
-        vivid_wayland_close_fd(&output->pending_acquire_fd);
-        vivid_wayland_close_fd(&output->pending_release_fd);
-        output->pending_frame = false;
-    }
+    vivid_wayland_output_discard_frame(output, "superseded");
     output->pending_acquire_fd = acquire_fd;
     output->pending_release_fd = release_fd;
-    output->pending_generation = generation_id;
-    output->pending_buffer = buffer_index;
-    output->pending_frame = true;
+    output->pending_buffer = buffer;
     vivid_wayland_output_present(output);
 }
 
@@ -835,8 +821,8 @@ handle_unbind(VividWaylandApp* app, const uint8_t* body, size_t body_len)
     if (vivid_display_unbind_body_read(body, body_len, &output_id, &generation) < 0)
         return;
     VividWaylandOutput* output = vivid_wayland_app_find_output_by_producer_id(app, output_id);
-    if (output)
-        vivid_wayland_output_retire_generation(output, generation);
+    if (output && output->generation.id == generation)
+        vivid_wayland_output_retire_generation(output, "unbind");
     vivid_wayland_producer_send_unbind_done(app, output_id, generation);
 }
 
@@ -902,6 +888,15 @@ vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect)
     if (!app)
         return;
     if (app->producer_fd >= 0) {
+        for (uint32_t i = 0; i < app->n_outputs; i++) {
+            const VividWaylandGeneration* pool = &app->outputs[i].generation;
+            if (!pool->id)
+                continue;
+            const int rc = vivid_drm_sync_drain(app->producer_fd, &app->recv_state, pool->drm_fd);
+            if (rc < 0)
+                vivid_wayland_warn("failed to release queued frames: %s", strerror(-rc));
+            break;
+        }
         close(app->producer_fd);
         app->producer_fd = -1;
     }
@@ -913,7 +908,7 @@ vivid_wayland_producer_disconnect(VividWaylandApp* app, bool schedule_reconnect)
     for (uint32_t i = 0; i < app->n_outputs; i++) {
         app->outputs[i].registered = false;
         app->outputs[i].producer_output_id = 0;
-        vivid_wayland_output_retire_generations(&app->outputs[i], "transport-close");
+        vivid_wayland_output_retire_generation(&app->outputs[i], "transport-close");
     }
     if (schedule_reconnect) {
         if (app->reconnect_delay_ms < VIVID_WAYLAND_RECONNECT_INITIAL_MS)

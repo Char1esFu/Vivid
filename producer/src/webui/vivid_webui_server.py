@@ -51,39 +51,18 @@ CONTROL_ACTIONS = {
 WALLPAPER_ENGINE_WORKSHOP_APP_ID = "431960"
 PROJECT_TYPES = {"video", "web", "scene"}
 PROJECT_CONTENT_RATINGS = ("Everyone", "Questionable", "Mature")
-SCENE_PROPERTY_TYPES = {
-    "bool",
-    "color",
-    "combo",
-    "directory",
-    "file",
-    "group",
-    "scenetexture",
-    "slider",
-    "text",
-    "textinput",
-}
-SCENE_PROPERTY_STRING_TYPES = {
-    "color",
-    "combo",
-    "directory",
-    "file",
-    "group",
-    "scenetexture",
-    "text",
-    "textinput",
-}
-SCENE_PROPERTY_EDITABLE_TYPES = {
-    "bool",
+SCENE_PROPERTY_EDITABLE_STRINGS = {
     "color",
     "combo",
     "directory",
     "file",
     "scenetexture",
-    "slider",
     "textinput",
 }
-THUMBNAIL_EXTENSIONS = {".gif", ".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+SCENE_PROPERTY_STRING_TYPES = SCENE_PROPERTY_EDITABLE_STRINGS | {"group", "text"}
+SCENE_PROPERTY_EDITABLE_TYPES = SCENE_PROPERTY_EDITABLE_STRINGS | {"bool", "slider"}
+THUMBNAIL_EXTENSIONS = (".gif", ".jpg", ".jpeg", ".png", ".webp", ".bmp")
+LOCAL_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".mkv", ".webm"}
 REMOTE_IMAGE_MAX_BYTES = 16 * 1024 * 1024
 REMOTE_IMAGE_TIMEOUT_SECONDS = 8
 REMOTE_IMAGE_USER_AGENT = (
@@ -194,6 +173,10 @@ def producer_control(socket_path, control_opcode, payload=None):
             raise RuntimeError(f"expected WELCOME, got opcode {opcode}")
 
         sock.sendall(encode_control_frame(control_opcode, payload))
+        if control_opcode == CONTROL_SET_STATE:
+            # The producer waits for every renderer's first frame before replying.
+            # Allow the three 60 s startup stages plus worker shutdown and HELLO.
+            sock.settimeout(3 * 60 + 20)
 
         for _ in range(32):
             opcode, body = read_frame(sock)
@@ -317,100 +300,65 @@ def per_output_target_key(request, state):
     return validate_display_key(state, primary_display_key(state))
 
 
-def clone_json_object(value):
-    return json.loads(json.dumps(value)) if isinstance(value, dict) else {}
-
-
-def property_payload_count(properties):
-    return len(properties) if isinstance(properties, dict) else 0
+def json_object(value):
+    return value if isinstance(value, dict) else {}
 
 
 SAVED_PROJECTS = "saved-projects"
 
 
-def saved_projects_for_display(state, display_key):
-    global_config = global_config_from_state(state)
-    projects = global_config.get(PER_OUTPUT_PROJECTS)
-    if not isinstance(projects, dict):
-        return {}
-    entry = projects.get(display_key)
-    if not isinstance(entry, dict):
-        return {}
+def per_output_projects(state):
+    return json_object(global_config_from_state(state).get(PER_OUTPUT_PROJECTS))
+
+
+def saved_projects(entry):
     saved = entry.get(SAVED_PROJECTS)
-    if saved is None:
-        saved = entry.get("savedProjects")
-    return clone_json_object(saved)
+    return json_object(entry.get("savedProjects") if saved is None else saved)
 
 
 def stored_project_entry(state, display_key, project_path):
-    if not display_key or not project_path:
-        return {}
-    saved = saved_projects_for_display(state, display_key)
-    entry = saved.get(project_path)
-    return clone_json_object(entry) if isinstance(entry, dict) else {}
-
-
-def per_output_projects_patch(state, display_key, update):
-    if not display_key:
-        raise ValueError("Display connector key is required for wallpaper selection")
-    global_config = global_config_from_state(state)
-    projects = clone_json_object(global_config.get(PER_OUTPUT_PROJECTS))
-    entry = clone_json_object(projects.get(display_key))
-    entry.update(update)
-    entry.pop("user-properties", None)
-    entry.pop("userProperties", None)
-    projects[display_key] = entry
-    return {PER_OUTPUT_PROJECTS: projects}
+    entry = json_object(per_output_projects(state).get(display_key))
+    return json_object(saved_projects(entry).get(project_path))
 
 
 def per_output_projects_remove_patch(state, display_key):
     if not display_key:
         raise ValueError("Display connector key is required for wallpaper removal")
-    global_config = global_config_from_state(state)
-    projects = clone_json_object(global_config.get(PER_OUTPUT_PROJECTS))
+    projects = per_output_projects(state).copy()
     projects.pop(display_key, None)
     return {PER_OUTPUT_PROJECTS: projects}
 
 
+def wallpaper_properties_patch(state, display_key, project_path, project_type, properties):
+    # The snapshot belongs to this request. Copy only the dictionaries we edit
+    # and let the control encoder read the remaining outputs and projects in place.
+    projects = per_output_projects(state).copy()
+    entry = json_object(projects.get(display_key)).copy()
+    saved = saved_projects(entry).copy()
+    project = json_object(saved.get(project_path)).copy()
+    if project_type:
+        project["project-type"] = project_type
+    project["user-properties"] = json_object(properties)
+    saved[project_path] = project
+    entry[SAVED_PROJECTS] = saved
+    entry.pop("savedProjects", None)
+    entry.pop("user-properties", None)
+    entry.pop("userProperties", None)
+    projects[display_key] = entry
+    return {PER_OUTPUT_PROJECTS: projects}
+
+
 def wallpaper_select_patch(state, display_key, project_path, project_type, properties):
-    global_config = global_config_from_state(state)
-    projects = clone_json_object(global_config.get(PER_OUTPUT_PROJECTS))
-    entry = clone_json_object(projects.get(display_key))
+    patch = wallpaper_properties_patch(state, display_key, project_path, project_type, properties)
+    entry = patch[PER_OUTPUT_PROJECTS][display_key]
     entry["project-path"] = project_path
     if project_type:
         entry["project-type"] = project_type
-    entry.pop("user-properties", None)
-    entry.pop("userProperties", None)
-    saved = clone_json_object(entry.get(SAVED_PROJECTS))
-    project_entry = clone_json_object(saved.get(project_path))
-    if project_type:
-        project_entry["project-type"] = project_type
-    project_entry["user-properties"] = clone_json_object(properties)
-    saved[project_path] = project_entry
-    entry[SAVED_PROJECTS] = saved
-    projects[display_key] = entry
-    return {PER_OUTPUT_PROJECTS: projects}
+    return patch
 
 
-def wallpaper_properties_patch(state, display_key, project_path, project_type, properties):
-    global_config = global_config_from_state(state)
-    projects = clone_json_object(global_config.get(PER_OUTPUT_PROJECTS))
-    entry = clone_json_object(projects.get(display_key))
-    saved = clone_json_object(entry.get(SAVED_PROJECTS))
-    project_entry = clone_json_object(saved.get(project_path))
-    if project_type:
-        project_entry["project-type"] = project_type
-    project_entry["user-properties"] = clone_json_object(properties)
-    saved[project_path] = project_entry
-    entry[SAVED_PROJECTS] = saved
-    entry.pop("user-properties", None)
-    entry.pop("userProperties", None)
-    projects[display_key] = entry
-    return {PER_OUTPUT_PROJECTS: projects}
-
-
-def is_dir(path):
-    return bool(path) and pathlib.Path(path).is_dir()
+def is_local_video(path):
+    return path.suffix.lower() in LOCAL_VIDEO_EXTENSIONS and path.is_file()
 
 
 def has_wallpaper_engine_install(steam_library_path):
@@ -430,6 +378,9 @@ def normalize_library_root_path(path):
     except OSError:
         current = current.absolute()
 
+    if is_local_video(current):
+        return str(current)
+
     probe = current
     while True:
         if has_wallpaper_engine_install(str(probe)):
@@ -446,10 +397,10 @@ def wallpaper_engine_project_roots(library_path):
     if not normalized:
         return []
 
-    if not has_wallpaper_engine_install(normalized):
-        return [normalized] if is_dir(normalized) else []
-
     root = pathlib.Path(normalized)
+    if not has_wallpaper_engine_install(normalized):
+        return [normalized] if root.is_dir() or is_local_video(root) else []
+
     candidates = [
         root / "steamapps" / "workshop" / "content" / WALLPAPER_ENGINE_WORKSHOP_APP_ID,
         root / "Steamapps" / "Workshop" / "content" / WALLPAPER_ENGINE_WORKSHOP_APP_ID,
@@ -558,14 +509,8 @@ def resolve_project_config_id(project_dir, manifest):
     return f"path:{project_dir}"
 
 
-def normalize_scene_property_type(value):
-    normalized = str(value or "").strip().lower()
-    return normalized if normalized in SCENE_PROPERTY_TYPES else (normalized or None)
-
-
 def normalize_scene_property_value(property_type, value, fallback=None):
-    normalized_type = normalize_scene_property_type(property_type)
-    if normalized_type == "bool":
+    if property_type == "bool":
         if isinstance(value, bool):
             return value
         if isinstance(value, (int, float)):
@@ -577,7 +522,7 @@ def normalize_scene_property_value(property_type, value, fallback=None):
             if lowered in ("1", "true", "on", "yes"):
                 return True
         return bool(fallback)
-    if normalized_type == "slider":
+    if property_type == "slider":
         if isinstance(value, (int, float)):
             return float(value)
         if isinstance(value, str):
@@ -586,11 +531,11 @@ def normalize_scene_property_value(property_type, value, fallback=None):
             except ValueError:
                 pass
         return float(fallback) if isinstance(fallback, (int, float)) else 0.0
-    if normalized_type in SCENE_PROPERTY_STRING_TYPES:
+    if property_type in SCENE_PROPERTY_STRING_TYPES:
         if isinstance(value, list):
             return " ".join(str(item) for item in value)
         if isinstance(value, str):
-            return value.strip() if normalized_type == "color" else value
+            return value.strip() if property_type == "color" else value
         if isinstance(value, bool):
             return "true" if value else "false"
         if isinstance(value, (int, float)):
@@ -625,7 +570,7 @@ def normalize_scene_property_options(property_data):
 def normalize_scene_property(name, property_data):
     if not isinstance(property_data, dict):
         return None
-    property_type = normalize_scene_property_type(property_data.get("type"))
+    property_type = str(property_data.get("type") or "").strip().lower()
     if not property_type:
         return None
     default_value = normalize_scene_property_value(property_type, property_data.get("value"), "")
@@ -665,36 +610,20 @@ def normalize_scene_properties(manifest, project_type):
     return sorted(result, key=lambda item: (item["order"], item["name"]))
 
 
-def directory_modified_time(path):
+def modified_time(path):
     try:
         return pathlib.Path(path).stat().st_mtime
     except OSError:
         return 0
 
 
-def load_project(project_dir):
-    manifest = read_project_json(project_dir)
-    if manifest is None:
-        return None
-    project_type = resolve_project_type(manifest)
-    if not project_type:
-        return None
-    entry = resolve_entry_file(manifest, project_type)
-    entry_path = resolve_regular_file(project_dir, entry)
-    if project_type == "scene" and not entry_path:
-        entry_path = resolve_regular_file(project_dir, "scene.pkg")
-    if entry and not entry_path and project_type != "scene":
-        return None
-
-    project_path = str(pathlib.Path(project_dir))
+def project_metadata(path, manifest, project_type, entry, entry_path, preview_path):
+    project_path = str(path)
     title = manifest.get("title").strip() if isinstance(manifest.get("title"), str) else ""
-    if not title:
-        title = pathlib.Path(project_dir).name
-
     return {
         "path": project_path,
-        "basename": pathlib.Path(project_dir).name,
-        "title": title,
+        "basename": path.name,
+        "title": title or path.name,
         "description": manifest.get("description") if isinstance(manifest.get("description"), str) else "",
         "tags": normalize_project_tags(manifest),
         "contentrating": normalize_project_content_rating(manifest.get("contentrating")),
@@ -703,11 +632,41 @@ def load_project(project_dir):
         "entry": entry,
         "entryPath": entry_path,
         "preview": manifest.get("preview") if isinstance(manifest.get("preview"), str) else None,
-        "previewPath": resolve_preview_file(project_dir, manifest),
+        "previewPath": preview_path,
         "configId": resolve_project_config_id(project_path, manifest),
         "sceneProperties": normalize_scene_properties(manifest, project_type),
-        "updatedTime": int(directory_modified_time(project_path)),
+        "updatedTime": int(modified_time(path)),
     }
+
+
+def load_project(path):
+    path = pathlib.Path(path)
+    if not path.is_dir():
+        if not is_local_video(path):
+            return None
+        # The renderer accepts a regular file as the project path. Keep that
+        # identity for per-display settings, even for videos in the same folder.
+        preview = next((image for ext in THUMBNAIL_EXTENSIONS
+                        if (image := path.with_suffix(ext)).is_file()), None)
+        manifest = {"title": path.stem, "preview": preview.name if preview else None}
+        return project_metadata(path, manifest, "video", path.name, str(path),
+                                str(preview) if preview else None)
+
+    manifest = read_project_json(path)
+    if manifest is None:
+        return None
+    project_type = resolve_project_type(manifest)
+    if not project_type:
+        return None
+    entry = resolve_entry_file(manifest, project_type)
+    entry_path = resolve_regular_file(path, entry)
+    if project_type == "scene" and not entry_path:
+        entry_path = resolve_regular_file(path, "scene.pkg")
+    if entry and not entry_path and project_type != "scene":
+        return None
+
+    return project_metadata(path, manifest, project_type, entry, entry_path,
+                            resolve_preview_file(path, manifest))
 
 
 def list_projects(library_path):
@@ -715,14 +674,13 @@ def list_projects(library_path):
     projects = []
     seen = set()
     for root in roots:
+        root = pathlib.Path(root)
         try:
-            children = sorted(pathlib.Path(root).iterdir(), key=lambda child: child.name)
+            children = list(root.iterdir()) if root.is_dir() else [root]
         except OSError:
             continue
         for child in children:
-            if not child.is_dir():
-                continue
-            project = load_project(str(child))
+            project = load_project(child)
             if not project or project["path"] in seen:
                 continue
             seen.add(project["path"])
@@ -742,6 +700,39 @@ def parse_query_bool(value, default=True):
     return str(value).strip().lower() not in ("0", "false", "no", "off")
 
 
+def gif_first_frame_end(source):
+    """Find the end of the first image without decoding pixels or reading later frames."""
+    def skip_color_table(flags):
+        if flags & 0x80:
+            source.read(3 * (2 << (flags & 7)))
+
+    # Extensions and compressed image data both use length-prefixed sub-blocks.
+    # Walk their boundaries instead of looking for marker bytes inside the data.
+    def skip_sub_blocks():
+        while length := source.read(1)[0]:
+            source.read(length)
+
+    try:
+        header = source.read(13)
+        if header[:6] not in (b"GIF87a", b"GIF89a"):
+            return None
+        skip_color_table(header[10])
+        marker = source.read(1)
+        while marker == b"\x21":
+            source.read(1)  # Extension label
+            skip_sub_blocks()
+            marker = source.read(1)
+        if marker != b"\x2c":
+            return None
+        descriptor = source.read(9)
+        skip_color_table(descriptor[8])
+        source.read(1)  # LZW minimum code size
+        skip_sub_blocks()
+        return source.tell()
+    except IndexError:
+        return None  # Incomplete image, let the browser handle the original file.
+
+
 def validate_remote_image_url(url):
     try:
         parsed = urllib.parse.urlsplit(url)
@@ -754,9 +745,21 @@ def validate_remote_image_url(url):
 
 class VividWebUIHandler(BaseHTTPRequestHandler):
     server_version = "VividWebUI/0.1"
+    # Reuse browser connections across a grid of previews. Keep short JSON
+    # replies prompt and release each connection's worker after an idle period.
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 10
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            # Navigation can cancel a preview or close an idle keep-alive socket.
+            return
 
     def _send_json(self, status, payload):
-        body = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -769,8 +772,34 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             return {}
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
-    def _serve_static(self):
-        request_path = urllib.parse.urlparse(self.path).path
+    def _send_file(self, target, *, cache_control=None, gif_poster=False):
+        try:
+            source = target.open("rb", buffering=-1 if gif_poster else 0)
+        except OSError:
+            self.send_error(404)
+            return
+
+        with source:
+            frame_end = gif_first_frame_end(source) if gif_poster else None
+            if gif_poster:
+                source.seek(0)
+            # The original header, palettes, transparency and first image form
+            # a complete static GIF once followed by the stream trailer.
+            trailer = b"\x3b" if frame_end else b""
+            size = frame_end or os.fstat(source.fileno()).st_size
+            content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size + len(trailer)))
+            if cache_control:
+                self.send_header("Cache-Control", cache_control)
+            self.end_headers()
+            if size:
+                self.connection.sendfile(source, count=size)
+            if trailer:
+                self.wfile.write(trailer)
+
+    def _serve_static(self, request_path):
         rel_path = request_path.lstrip("/") or "index.html"
         if rel_path.endswith("/"):
             rel_path += "index.html"
@@ -781,28 +810,16 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
 
-        data = target.read_bytes()
-        content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_file(target)
 
-    def _serve_file(self, path):
+    def _serve_thumbnail(self, path, poster):
         target = pathlib.Path(path)
         if target.suffix.lower() not in THUMBNAIL_EXTENSIONS or not target.is_file():
             self.send_error(404)
             return
 
-        data = target.read_bytes()
-        content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "private, max-age=60")
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_file(target, cache_control="private, max-age=60",
+                        gif_poster=poster and target.suffix.lower() == ".gif")
 
     def _serve_remote_image(self, url):
         parsed = validate_remote_image_url(url)
@@ -886,11 +903,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             return
 
         if request_path == "/api/thumbnail":
-            thumbnail_path = query.get("path", "")
-            try:
-                self._serve_file(thumbnail_path)
-            except Exception as error:
-                self._send_json(404, {"ok": False, "error": str(error)})
+            self._serve_thumbnail(query.get("path", ""), parse_query_bool(query.get("poster"), False))
             return
 
         if request_path == "/api/remote-image":
@@ -900,7 +913,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(error)})
             return
 
-        self._serve_static()
+        self._serve_static(request_path)
 
     def do_POST(self):
         request_path, _query = parse_query(self.path)
@@ -934,10 +947,6 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                     properties = stored.get("user-properties")
                     if properties is None:
                         properties = stored.get("userProperties")
-                    if properties is None:
-                        properties = {}
-                    if not isinstance(properties, dict):
-                        properties = {}
                     if not project_type:
                         project_type = (
                             stored.get("project-type")
@@ -946,14 +955,13 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                             or ""
                         )
                     properties_source = "saved-projects"
-                elif not isinstance(properties, dict):
-                    properties = {}
+                properties = json_object(properties)
 
                 print(
                     "VividWebUI: wallpaper select "
                     f"display={target_key} project={project_path} "
                     f"properties-source={properties_source} "
-                    f"count={property_payload_count(properties)}",
+                    f"count={len(properties)}",
                     flush=True,
                 )
                 control = producer_control(
@@ -994,11 +1002,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
             try:
                 request = self._read_json_body()
                 project_path = request.get("projectPath") or request.get("path") or ""
-                properties = request.get("properties")
-                if properties is None:
-                    properties = {}
-                elif not isinstance(properties, dict):
-                    properties = {}
+                properties = json_object(request.get("properties"))
                 _control, state = self._producer_state()
                 target_key = per_output_target_key(request, state)
                 if not target_key:
@@ -1010,7 +1014,7 @@ class VividWebUIHandler(BaseHTTPRequestHandler):
                 print(
                     "VividWebUI: wallpaper properties "
                     f"display={target_key} project={project_path} "
-                    f"count={property_payload_count(properties)}",
+                    f"count={len(properties)}",
                     flush=True,
                 )
                 control = producer_control(

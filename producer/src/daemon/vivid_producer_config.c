@@ -1,4 +1,5 @@
 #include "vivid_producer_config.h"
+#include "vivid_json.h"
 #include "vivid_producer_config_schema.h"
 
 #include "../protocol/vivid_display_protocol.h"
@@ -18,24 +19,6 @@ default_config_path(void)
                             "vivid-producer",
                             "config-v1.json",
                             NULL);
-}
-
-static const gchar*
-json_get_string(JsonObject* object, const gchar* member, const gchar* fallback)
-{
-    if (!object || !json_object_has_member(object, member))
-        return fallback;
-    if (json_object_get_null_member(object, member))
-        return fallback;
-    return json_object_get_string_member(object, member);
-}
-
-static gboolean
-json_get_boolean(JsonObject* object, const gchar* member, gboolean fallback)
-{
-    if (!object || !json_object_has_member(object, member))
-        return fallback;
-    return json_object_get_boolean_member(object, member);
 }
 
 static gint
@@ -76,11 +59,15 @@ json_get_int_clamped(JsonObject* object,
     return fallback;
 }
 
-static void
+static gboolean
 replace_string(gchar** target, const gchar* value)
 {
+    const gchar* next = value ? value : "";
+    if (g_strcmp0(*target, next) == 0)
+        return FALSE;
     g_free(*target);
-    *target = g_strdup(value ? value : "");
+    *target = g_strdup(next);
+    return TRUE;
 }
 
 static const gchar*
@@ -172,30 +159,6 @@ replace_saved_projects(VividDisplayPrefs* prefs, JsonObject* source)
                                json_node_copy(node));
     }
     g_list_free(project_paths);
-}
-
-static gchar* json_node_to_compact_string(JsonNode* node);
-
-static gchar*
-json_object_member_to_compact_string(JsonObject*  object,
-                                     const gchar* kebab_member,
-                                     const gchar* camel_member)
-{
-    JsonNode* node = NULL;
-
-    if (!object)
-        return g_strdup("{}");
-    if (json_object_has_member(object, kebab_member))
-        node = json_object_get_member(object, kebab_member);
-    else if (camel_member && json_object_has_member(object, camel_member))
-        node = json_object_get_member(object, camel_member);
-    if (!node)
-        return g_strdup("{}");
-
-    JsonNode* copied = json_node_copy(node);
-    gchar*    text = json_node_to_compact_string(copied);
-    json_node_unref(copied);
-    return text;
 }
 
 static void
@@ -314,31 +277,22 @@ vivid_auto_policy_load(VividAutoPolicy* policy, JsonObject* object)
 }
 
 static void
-vivid_auto_policy_save(JsonBuilder* builder, const VividAutoPolicy* policy)
+vivid_auto_policy_save(JsonObject* entry, const VividAutoPolicy* policy)
 {
-    if (!builder || vivid_auto_policy_is_empty(policy))
+    if (vivid_auto_policy_is_empty(policy))
         return;
 
-    json_builder_set_member_name(builder, "auto-policy");
-    json_builder_begin_object(builder);
-    if (policy->has_playback_on_focus) {
-        json_builder_set_member_name(builder, "playback-on-focus");
-        json_builder_add_int_value(builder, (gint)policy->playback_on_focus);
-    }
-    if (policy->has_playback_on_maximize_or_fullscreen) {
-        json_builder_set_member_name(builder, "playback-on-maximize-or-fullscreen");
-        json_builder_add_int_value(builder,
-                                   (gint)policy->playback_on_maximize_or_fullscreen);
-    }
-    if (policy->has_playback_on_audio) {
-        json_builder_set_member_name(builder, "playback-on-audio");
-        json_builder_add_int_value(builder, (gint)policy->playback_on_audio);
-    }
-    if (policy->has_playback_on_battery) {
-        json_builder_set_member_name(builder, "playback-on-battery");
-        json_builder_add_int_value(builder, (gint)policy->playback_on_battery);
-    }
-    json_builder_end_object(builder);
+    JsonObject* overrides = json_object_new();
+    if (policy->has_playback_on_focus)
+        json_object_set_int_member(overrides, "playback-on-focus", policy->playback_on_focus);
+    if (policy->has_playback_on_maximize_or_fullscreen)
+        json_object_set_int_member(overrides, "playback-on-maximize-or-fullscreen",
+                                   policy->playback_on_maximize_or_fullscreen);
+    if (policy->has_playback_on_audio)
+        json_object_set_int_member(overrides, "playback-on-audio", policy->playback_on_audio);
+    if (policy->has_playback_on_battery)
+        json_object_set_int_member(overrides, "playback-on-battery", policy->playback_on_battery);
+    json_object_set_object_member(entry, "auto-policy", overrides);
 }
 
 VividDisplayPrefs*
@@ -373,8 +327,7 @@ display_prefs_project_is_empty(const VividDisplayPrefs* prefs)
     if (!prefs || !prefs->project)
         return TRUE;
 
-    const gchar* project_path = json_get_string(prefs->project, "project-path", "");
-    if (project_path && *project_path)
+    if (*vivid_display_prefs_project_path(prefs))
         return FALSE;
 
     if (json_object_has_member(prefs->project, "type"))
@@ -454,7 +407,7 @@ display_prefs_from_json_object(JsonObject* entry)
         prefs->rotation =
             json_get_int_clamped(entry, "rotation", VIVID_DISPLAY_PREFS_UNSET, 0, 3);
     if (json_object_has_member(entry, "alias"))
-        replace_string(&prefs->alias, json_get_string(entry, "alias", ""));
+        replace_string(&prefs->alias, vivid_json_get_string(entry, "alias", ""));
 
     if (json_object_has_member(entry, "saved-projects"))
         replace_saved_projects(prefs,
@@ -497,48 +450,13 @@ display_prefs_to_json_object(const VividDisplayPrefs* prefs)
     if (prefs->alias && *prefs->alias)
         json_object_set_string_member(entry, "alias", prefs->alias);
 
-    if (prefs->saved_projects && json_object_get_size(prefs->saved_projects) > 0) {
-        JsonObject* saved_projects = json_object_new();
-        GList*      project_paths = json_object_get_members(prefs->saved_projects);
-        for (GList* iter = project_paths; iter; iter = iter->next) {
-            const gchar* project_path = iter->data;
-            JsonNode*    node =
-                json_object_get_member(prefs->saved_projects, project_path);
-            if (!project_path || !*project_path || !node)
-                continue;
+    /* Saved projects are normalized on input and replaced as a whole.
+     * Snapshots can retain that object until serialization is complete. */
+    if (prefs->saved_projects && json_object_get_size(prefs->saved_projects) > 0)
+        json_object_set_object_member(entry, "saved-projects", json_object_ref(prefs->saved_projects));
 
-            json_object_set_member(saved_projects,
-                                   project_path,
-                                   json_node_copy(node));
-        }
-        g_list_free(project_paths);
-        json_object_set_object_member(entry, "saved-projects", saved_projects);
-    }
-
-    if (!vivid_auto_policy_is_empty(&prefs->auto_policy)) {
-        JsonBuilder* builder = json_builder_new();
-        vivid_auto_policy_save(builder, &prefs->auto_policy);
-        JsonNode* node = json_builder_get_root(builder);
-        if (node && JSON_NODE_HOLDS_OBJECT(node))
-            json_object_set_member(entry,
-                                   "auto-policy",
-                                   json_node_copy(node));
-        if (node)
-            json_node_unref(node);
-        g_object_unref(builder);
-    }
-
+    vivid_auto_policy_save(entry, &prefs->auto_policy);
     return entry;
-}
-
-static VividDisplayPrefs*
-display_prefs_copy(const VividDisplayPrefs* prefs)
-{
-    if (!prefs)
-        return NULL;
-
-    g_autoptr(JsonObject) entry = display_prefs_to_json_object(prefs);
-    return display_prefs_from_json_object(entry);
 }
 
 static void
@@ -580,139 +498,62 @@ vivid_producer_config_display_prefs(const VividProducerConfig* config,
     return g_hash_table_lookup(config->display_prefs, display_key);
 }
 
-const JsonObject*
-vivid_producer_config_display_project_view(const VividProducerConfig* config,
-                                           const gchar*               display_key)
+const gchar*
+vivid_display_prefs_project_path(const VividDisplayPrefs* prefs)
 {
-    const VividDisplayPrefs* prefs =
-        vivid_producer_config_display_prefs(config, display_key);
-    return prefs ? prefs->project : NULL;
+    return prefs ? vivid_json_get_string(prefs->project, "project-path", "") : "";
+}
+
+gint
+vivid_display_prefs_content_fit(const VividDisplayPrefs* prefs)
+{
+    return prefs
+        ? json_get_int_clamped(prefs->project, "content-fit", VIVID_DISPLAY_PREFS_UNSET, 1, 3)
+        : VIVID_DISPLAY_PREFS_UNSET;
 }
 
 gchar*
-vivid_producer_config_stored_user_properties_json(const VividProducerConfig* config,
-                                                 const gchar*               display_key,
-                                                 const gchar*               project_path)
+vivid_display_prefs_user_properties_json(const VividDisplayPrefs* prefs)
 {
-    const VividDisplayPrefs* prefs =
-        vivid_producer_config_display_prefs(config, display_key);
-    JsonObject*              entry = NULL;
+    const gchar* path = vivid_display_prefs_project_path(prefs);
+    if (!*path || !json_object_has_member(prefs->saved_projects, path))
+        return NULL;
 
-    if (!prefs || !project_path || !*project_path || !prefs->saved_projects)
-        return g_strdup("{}");
-
-    if (!json_object_has_member(prefs->saved_projects, project_path))
-        return g_strdup("{}");
-
-    entry = json_object_get_object_member(prefs->saved_projects, project_path);
-    return json_object_member_to_compact_string(entry,
-                                                "user-properties",
-                                                "userProperties");
-}
-
-GHashTable*
-vivid_producer_config_snapshot_display_prefs(const VividProducerConfig* config)
-{
-    GHashTable* snapshot =
-        g_hash_table_new_full(g_str_hash,
-                              g_str_equal,
-                              g_free,
-                              (GDestroyNotify)vivid_display_prefs_free);
-    if (!config || !config->display_prefs)
-        return snapshot;
-
-    GHashTableIter iter;
-    gpointer key = NULL;
-    gpointer value = NULL;
-    g_hash_table_iter_init(&iter, config->display_prefs);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        g_hash_table_insert(snapshot,
-                            g_strdup(key),
-                            display_prefs_copy(value));
-    }
-    return snapshot;
-}
-
-void
-vivid_producer_config_free_display_prefs_snapshot(GHashTable* snapshot)
-{
-    g_hash_table_destroy(snapshot);
+    JsonObject* entry = json_object_get_object_member(prefs->saved_projects, path);
+    if (!entry)
+        return NULL;
+    JsonNode* node = json_object_get_member(entry, "user-properties");
+    if (!node)
+        node = json_object_get_member(entry, "userProperties");
+    return node ? json_to_string(node, FALSE) : NULL;
 }
 
 static gboolean
 display_prefs_render_contract_changed(const VividDisplayPrefs* previous,
                                       const VividDisplayPrefs* current)
 {
-    const JsonObject* previous_project = previous ? previous->project : NULL;
-    const JsonObject* current_project = current ? current->project : NULL;
-
-    const gchar* previous_project_path =
-        json_get_string((JsonObject*)previous_project, "project-path", "");
-    const gchar* current_project_path =
-        json_get_string((JsonObject*)current_project, "project-path", "");
-    if (g_strcmp0(previous_project_path, current_project_path) != 0)
-        return TRUE;
-
-    const gint previous_content_fit =
-        previous_project
-            ? json_get_int_clamped((JsonObject*)previous_project,
-                                   "content-fit",
-                                   -1,
-                                   -1,
-                                   3)
-            : -1;
-    const gint current_content_fit =
-        current_project
-            ? json_get_int_clamped((JsonObject*)current_project,
-                                   "content-fit",
-                                   -1,
-                                   -1,
-                                   3)
-            : -1;
-    return previous_content_fit != current_content_fit;
+    return g_strcmp0(vivid_display_prefs_project_path(previous),
+                     vivid_display_prefs_project_path(current)) != 0 ||
+        vivid_display_prefs_content_fit(previous) != vivid_display_prefs_content_fit(current);
 }
 
-gboolean
-vivid_producer_config_display_prefs_render_contract_changed(
-    GHashTable*                previous_snapshot,
-    const VividProducerConfig* config)
+static gboolean
+display_bindings_changed(GHashTable* previous, GHashTable* current)
 {
-    if (!config)
-        return FALSE;
-
-    GHashTable* previous = previous_snapshot;
-    GHashTable* current_keys = config->display_prefs;
-    if (!previous && !current_keys)
-        return FALSE;
-
-    if (previous) {
-        GHashTableIter iter;
-        gpointer key = NULL;
-        gpointer value = NULL;
-        g_hash_table_iter_init(&iter, previous);
-        while (g_hash_table_iter_next(&iter, &key, &value)) {
-            const VividDisplayPrefs* current =
-                current_keys
-                    ? g_hash_table_lookup(current_keys, key)
-                    : NULL;
-            if (display_prefs_render_contract_changed(value, current))
-                return TRUE;
-        }
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, previous);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        if (display_prefs_render_contract_changed(value, g_hash_table_lookup(current, key)))
+            return TRUE;
     }
 
-    if (current_keys) {
-        GHashTableIter iter;
-        gpointer key = NULL;
-        gpointer value = NULL;
-        g_hash_table_iter_init(&iter, current_keys);
-        while (g_hash_table_iter_next(&iter, &key, &value)) {
-            if (previous && g_hash_table_lookup(previous, key))
-                continue;
-            if (display_prefs_render_contract_changed(NULL, value))
-                return TRUE;
-        }
+    g_hash_table_iter_init(&iter, current);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        if (!g_hash_table_contains(previous, key) &&
+            display_prefs_render_contract_changed(NULL, value))
+            return TRUE;
     }
-
     return FALSE;
 }
 
@@ -939,6 +780,9 @@ vivid_application_playback_rule_new(const gchar*                  name,
     VividApplicationPlaybackRule* rule = g_new0(VividApplicationPlaybackRule, 1);
     rule->name = g_strdup(name ? name : "");
     g_strstrip(rule->name);
+    /* Preserve the spelling in saved settings. Window and player reports
+     * use the lowercase identifier for all comparisons. */
+    rule->identifier = g_utf8_strdown(rule->name, -1);
     rule->condition =
         normalize_application_rule_condition((gint)condition,
                                              VIVID_APPLICATION_RULE_CONDITION_RUNNING);
@@ -954,6 +798,7 @@ vivid_application_playback_rule_free(gpointer data)
     if (!rule)
         return;
 
+    g_free(rule->identifier);
     g_free(rule->name);
     g_free(rule);
 }
@@ -977,9 +822,9 @@ load_application_rules_member(JsonObject* object,
         if (!rule_object)
             continue;
 
-        const gchar* name = json_get_string(rule_object, "name", "");
+        const gchar* name = vivid_json_get_string(rule_object, "name", "");
         if (!name || !*name)
-            name = json_get_string(rule_object, "application", "");
+            name = vivid_json_get_string(rule_object, "application", "");
         if (!name || !*name)
             continue;
 
@@ -999,17 +844,6 @@ load_application_rules_member(JsonObject* object,
         else
             vivid_application_playback_rule_free(rule);
     }
-}
-
-static gchar*
-json_node_to_compact_string(JsonNode* node)
-{
-    JsonGenerator* generator = json_generator_new();
-    json_generator_set_root(generator, node);
-    json_generator_set_pretty(generator, FALSE);
-    gchar* text = json_generator_to_data(generator, NULL);
-    g_object_unref(generator);
-    return text;
 }
 
 void
@@ -1073,9 +907,9 @@ vivid_producer_config_load(VividProducerConfig* config)
         ? json_object_get_object_member(root, "global")
         : root;
 
-    config->mute = json_get_boolean(global, "mute", config->mute);
+    config->mute = vivid_json_get_boolean(global, "mute", config->mute);
     config->volume = json_get_int_clamped(global, "volume", config->volume, 0, 100);
-    config->change_wallpaper = json_get_boolean(global, "change-wallpaper", config->change_wallpaper);
+    config->change_wallpaper = vivid_json_get_boolean(global, "change-wallpaper", config->change_wallpaper);
     load_string_member(global, "change-wallpaper-directory-path", &config->change_wallpaper_directory_path);
     config->change_wallpaper_interval =
         json_get_int_clamped(global, "change-wallpaper-interval", config->change_wallpaper_interval, 1, 1440);
@@ -1101,14 +935,14 @@ vivid_producer_config_load(VividProducerConfig* config)
                                  "playback-on-battery",
                                  config->playback_on_battery,
                                  VIVID_PLAYBACK_ACTION_STOP);
-    if (json_get_boolean(global, "pause-on-focus", FALSE))
+    if (vivid_json_get_boolean(global, "pause-on-focus", FALSE))
         config->playback_on_focus = VIVID_PLAYBACK_ACTION_PAUSE_ALL;
     if (json_get_int_clamped(global, "pause-on-maximize-or-fullscreen", 0, 0, 2) > 0)
         config->playback_on_maximize_or_fullscreen =
             VIVID_PLAYBACK_ACTION_PAUSE_PER_MONITOR;
     if (json_get_int_clamped(global, "pause-on-battery", 0, 0, 2) > 0)
         config->playback_on_battery = VIVID_PLAYBACK_ACTION_PAUSE_ALL;
-    if (json_get_boolean(global, "pause-on-mpris-playing", FALSE))
+    if (vivid_json_get_boolean(global, "pause-on-mpris-playing", FALSE))
         config->playback_on_audio = VIVID_PLAYBACK_ACTION_PAUSE_ALL;
     load_application_rules_member(global, "application-rules", config->application_rules);
     if (config->application_rules->len == 0 && json_object_has_member(global, "stop-on-applications")) {
@@ -1123,11 +957,11 @@ vivid_producer_config_load(VividProducerConfig* config)
                                 VIVID_PLAYBACK_ACTION_STOP));
         }
     }
-    config->debug_mode = json_get_boolean(global, "debug-mode", config->debug_mode);
+    config->debug_mode = vivid_json_get_boolean(global, "debug-mode", config->debug_mode);
     load_string_member(global, "render-device", &config->render_device);
     config->content_fit = json_get_int_clamped(global, "content-fit", config->content_fit, 1, 3);
     config->scene_fps = json_get_int_clamped(global, "scene-fps", config->scene_fps, 5, 240);
-    config->gfx_reflections = json_get_boolean(global, "gfx-reflections", config->gfx_reflections);
+    config->gfx_reflections = vivid_json_get_boolean(global, "gfx-reflections", config->gfx_reflections);
     config->gfx_volumetrics =
         json_get_int_clamped(global, "gfx-volumetrics", config->gfx_volumetrics, 0, 4);
     config->gfx_shadows =
@@ -1139,14 +973,14 @@ vivid_producer_config_load(VividProducerConfig* config)
     config->gfx_texture_resolution =
         json_get_int_clamped(global, "gfx-texture-resolution", config->gfx_texture_resolution, 0, 2);
     config->startup_delay = json_get_int_clamped(global, "startup-delay", config->startup_delay, 0, 10000);
-    config->show_panel_menu = json_get_boolean(global, "show-panel-menu", config->show_panel_menu);
+    config->show_panel_menu = vivid_json_get_boolean(global, "show-panel-menu", config->show_panel_menu);
     load_string_member(global, "project-browser-filter-state", &config->project_browser_filter_state);
     load_string_member(global, "project-browser-sort-key", &config->project_browser_sort_key);
     if (json_object_has_member(global, "multi-display-mode")) {
         replace_string(&config->multi_display_mode,
-                       normalize_multi_display_mode(json_get_string(global,
-                                                                    "multi-display-mode",
-                                                                    "clone")));
+                       normalize_multi_display_mode(vivid_json_get_string(global,
+                                                                          "multi-display-mode",
+                                                                          "clone")));
     }
     load_string_member(global, "primary-display-key", &config->primary_display_key);
     load_string_member(global,
@@ -1304,17 +1138,28 @@ vivid_producer_config_save(const VividProducerConfig* config)
     return ok;
 }
 
-static void
-apply_set_state_payload(VividProducerConfig* config, JsonObject* payload)
+static const gchar*
+effective_render_device(const gchar* device)
 {
-    if (json_get_boolean(payload, "reset-defaults", FALSE)) {
+    return device && *device ? device : "auto";
+}
+
+static void
+apply_set_state_payload(VividProducerConfig* config,
+                        JsonObject* payload,
+                        VividConfigChanges* changes)
+{
+    if (vivid_json_get_boolean(payload, "reset-defaults", FALSE)) {
+        changes->rebind_outputs = TRUE;
+        changes->render_device_changed =
+            g_strcmp0(effective_render_device(config->render_device), "auto") != 0;
         vivid_producer_config_reset_defaults(config);
         return;
     }
 
-    config->mute = json_get_boolean(payload, "mute", config->mute);
+    config->mute = vivid_json_get_boolean(payload, "mute", config->mute);
     config->volume = json_get_int_clamped(payload, "volume", config->volume, 0, 100);
-    config->change_wallpaper = json_get_boolean(payload, "change-wallpaper", config->change_wallpaper);
+    config->change_wallpaper = vivid_json_get_boolean(payload, "change-wallpaper", config->change_wallpaper);
     load_string_member(payload, "change-wallpaper-directory-path", &config->change_wallpaper_directory_path);
     config->change_wallpaper_interval =
         json_get_int_clamped(payload, "change-wallpaper-interval", config->change_wallpaper_interval, 1, 1440);
@@ -1343,11 +1188,19 @@ apply_set_state_payload(VividProducerConfig* config, JsonObject* payload)
     load_application_rules_member(payload,
                                   "application-rules",
                                   config->application_rules);
-    config->debug_mode = json_get_boolean(payload, "debug-mode", config->debug_mode);
-    load_string_member(payload, "render-device", &config->render_device);
-    config->content_fit = json_get_int_clamped(payload, "content-fit", config->content_fit, 1, 3);
+    config->debug_mode = vivid_json_get_boolean(payload, "debug-mode", config->debug_mode);
+    if (json_object_has_member(payload, "render-device")) {
+        const gchar* device = json_object_get_string_member(payload, "render-device");
+        changes->render_device_changed =
+            g_strcmp0(effective_render_device(config->render_device),
+                      effective_render_device(device)) != 0;
+        replace_string(&config->render_device, device);
+    }
+    const gint fit = json_get_int_clamped(payload, "content-fit", config->content_fit, 1, 3);
+    changes->rebind_outputs = fit != config->content_fit;
+    config->content_fit = fit;
     config->scene_fps = json_get_int_clamped(payload, "scene-fps", config->scene_fps, 5, 240);
-    config->gfx_reflections = json_get_boolean(payload, "gfx-reflections", config->gfx_reflections);
+    config->gfx_reflections = vivid_json_get_boolean(payload, "gfx-reflections", config->gfx_reflections);
     config->gfx_volumetrics =
         json_get_int_clamped(payload, "gfx-volumetrics", config->gfx_volumetrics, 0, 4);
     config->gfx_shadows =
@@ -1359,26 +1212,27 @@ apply_set_state_payload(VividProducerConfig* config, JsonObject* payload)
     config->gfx_texture_resolution =
         json_get_int_clamped(payload, "gfx-texture-resolution", config->gfx_texture_resolution, 0, 2);
     config->startup_delay = json_get_int_clamped(payload, "startup-delay", config->startup_delay, 0, 10000);
-    config->show_panel_menu = json_get_boolean(payload, "show-panel-menu", config->show_panel_menu);
+    config->show_panel_menu = vivid_json_get_boolean(payload, "show-panel-menu", config->show_panel_menu);
     load_string_member(payload, "project-browser-filter-state", &config->project_browser_filter_state);
     load_string_member(payload, "project-browser-sort-key", &config->project_browser_sort_key);
     if (json_object_has_member(payload, "multi-display-mode")) {
-        replace_string(&config->multi_display_mode,
-                       normalize_multi_display_mode(json_get_string(payload,
-                                                                    "multi-display-mode",
-                                                                    "clone")));
+        const gchar* mode = json_object_get_string_member(payload, "multi-display-mode");
+        changes->rebind_outputs |=
+            replace_string(&config->multi_display_mode, normalize_multi_display_mode(mode));
     }
-    if (json_object_has_member(payload, "primary-display-key"))
-        load_string_member(payload,
-                           "primary-display-key",
-                           &config->primary_display_key);
-    if (json_object_has_member(payload, "current-config-display-key"))
-        load_string_member(payload,
-                           "current-config-display-key",
-                           &config->current_config_display_key);
+    if (json_object_has_member(payload, "primary-display-key")) {
+        changes->rebind_outputs |= replace_string(
+            &config->primary_display_key, json_object_get_string_member(payload, "primary-display-key"));
+    }
+    load_string_member(payload, "current-config-display-key", &config->current_config_display_key);
     if (json_object_has_member(payload, "per-output-projects")) {
+        /* Keep the old table alive just for the comparison. A volume or
+         * playback update never needs to copy the saved wallpaper library. */
+        g_autoptr(GHashTable) previous = g_steal_pointer(&config->display_prefs);
         JsonObject* projects = json_object_get_object_member(payload, "per-output-projects");
         config_replace_display_prefs_from_object(config, projects);
+        if (!changes->rebind_outputs)
+            changes->rebind_outputs = display_bindings_changed(previous, config->display_prefs);
     }
 }
 
@@ -1386,9 +1240,12 @@ gboolean
 vivid_producer_config_apply_control(VividProducerConfig* config,
                                      guint16               control_opcode,
                                      JsonObject*           payload,
+                                     VividConfigChanges*   changes,
                                      GError**              error)
 {
     g_return_val_if_fail(config != NULL, FALSE);
+    g_return_val_if_fail(changes != NULL, FALSE);
+    *changes = (VividConfigChanges) {0};
 
     if (!payload) {
         g_set_error(error,
@@ -1400,7 +1257,7 @@ vivid_producer_config_apply_control(VividProducerConfig* config,
 
     switch (control_opcode) {
     case VIVID_DISPLAY_CONTROL_SET_MUTED:
-        config->mute = json_get_boolean(payload, "mute", json_get_boolean(payload, "muted", config->mute));
+        config->mute = vivid_json_get_boolean(payload, "mute", vivid_json_get_boolean(payload, "muted", config->mute));
         return TRUE;
 
     case VIVID_DISPLAY_CONTROL_SET_VOLUME:
@@ -1424,7 +1281,7 @@ vivid_producer_config_apply_control(VividProducerConfig* config,
     case VIVID_DISPLAY_CONTROL_SET_STATE:
         if (!validate_set_state_payload(payload, error))
             return FALSE;
-        apply_set_state_payload(config, payload);
+        apply_set_state_payload(config, payload, changes);
         return TRUE;
 
     default:
@@ -1437,19 +1294,15 @@ vivid_producer_config_apply_control(VividProducerConfig* config,
     }
 }
 
-gchar*
-vivid_producer_config_to_json(const VividProducerConfig* config)
+JsonNode*
+vivid_producer_config_snapshot(const VividProducerConfig* config)
 {
-    JsonBuilder* builder = json_builder_new();
+    g_autoptr(JsonBuilder) builder = json_builder_new();
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "configPath");
     json_builder_add_string_value(builder, config->config_path);
     builder_add_config_global(builder, config);
     json_builder_end_object(builder);
 
-    JsonNode* root = json_builder_get_root(builder);
-    gchar* text = json_node_to_compact_string(root);
-    json_node_unref(root);
-    g_object_unref(builder);
-    return text;
+    return json_builder_get_root(builder);
 }

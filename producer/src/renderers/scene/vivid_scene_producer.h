@@ -8,43 +8,22 @@
 #pragma once
 
 #include "../../graphics/vivid_gpu_devices.h"
+#include "../../renderer_api/vivid_producer_buffer.h"
 #include "../../renderer_api/vivid_renderer_release_gate.h"
 
 #include <glib.h>
 
 G_BEGIN_DECLS
 
-#define VIVID_SCENE_PRODUCER_MAX_PLANES 4u
-#define VIVID_SCENE_PRODUCER_MAX_BUFFERS 3u
+#define VIVID_SCENE_PRODUCER_MAX_PLANES VIVID_PRODUCER_MAX_PLANES
+#define VIVID_SCENE_PRODUCER_MAX_BUFFERS VIVID_PRODUCER_MAX_BUFFERS
 #define VIVID_SCENE_PRODUCER_DMABUF_MAX_CAPS 64u
 
 typedef struct _VividSceneProducer VividSceneProducer;
 
-typedef struct
-{
-    gint    fd;
-    guint32 stride;
-    guint32 offset;
-} VividSceneProducerPlane;
-
-typedef struct
-{
-    guint32 index;
-    guint64 size;
-    guint32 n_planes;
-    VividSceneProducerPlane planes[VIVID_SCENE_PRODUCER_MAX_PLANES];
-} VividSceneProducerBuffer;
-
-typedef struct
-{
-    guint32 width;
-    guint32 height;
-    guint32 fourcc;
-    guint64 modifier;
-    gboolean premultiplied;
-    guint32 n_buffers;
-    VividSceneProducerBuffer buffers[VIVID_SCENE_PRODUCER_MAX_BUFFERS];
-} VividSceneProducerBufferSet;
+typedef VividProducerPlane VividSceneProducerPlane;
+typedef VividProducerBuffer VividSceneProducerBuffer;
+typedef VividProducerBufferSet VividSceneProducerBufferSet;
 
 typedef enum
 {
@@ -128,10 +107,18 @@ void vivid_scene_producer_set_pointer_button(VividSceneProducer* self,
                                               gboolean             pressed);
 void vivid_scene_producer_set_media_state_json(VividSceneProducer* self,
                                                 const gchar*         media_state_json);
-void vivid_scene_producer_set_audio_samples(VividSceneProducer* self,
-                                             GVariant*            audio_samples);
+void vivid_scene_producer_set_audio_samples_f32(VividSceneProducer* self,
+                                                const gfloat* samples,
+                                                guint32 count);
 void vivid_scene_producer_set_release_gate(VividSceneProducer*          self,
                                             const VividRendererReleaseGate* gate);
+
+/* Register before configuration. Scene loading continues on the scene looper
+ * after configure returns, so the callback must remain valid until teardown. */
+typedef void (*VividSceneLoadErrorCallback)(const gchar* message, gpointer user_data);
+void vivid_scene_producer_set_load_error_callback(VividSceneProducer* self,
+                                                  VividSceneLoadErrorCallback callback,
+                                                  gpointer user_data);
 
 /*
  * Invoked from the scene render thread whenever a new frame becomes visible

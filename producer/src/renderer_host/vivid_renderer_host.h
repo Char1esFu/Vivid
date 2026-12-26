@@ -60,6 +60,8 @@ typedef struct
     gboolean (*quiesce)(VividRendererHost* host,
                         gpointer backend_data,
                         GError** error);
+    /* Called once after entering initialize, even on failure or peer loss.
+     * Stop and join all publishing threads before returning. */
     void (*shutdown)(VividRendererHost* host, gpointer backend_data);
 } VividRendererHostBackend;
 
@@ -94,6 +96,13 @@ gboolean vivid_renderer_host_publish_moved(VividRendererHost* host,
 
 const gchar* vivid_renderer_host_renderer_id(const VividRendererHost* host);
 guint64 vivid_renderer_host_instance_id(const VividRendererHost* host);
+
+/* Report a fatal asynchronous backend failure from any publishing thread.
+ * The host drains earlier events and sends the diagnostic before shutdown. */
+void vivid_renderer_host_report_error(VividRendererHost* host,
+                                      VividRendererErrorCode code,
+                                      VividRendererLifecycleStage stage,
+                                      const gchar* diagnostic);
 
 /* Parse host-only argv, supervise the IPC loop, and return the process exit code. */
 gint vivid_renderer_host_run(gint argc,

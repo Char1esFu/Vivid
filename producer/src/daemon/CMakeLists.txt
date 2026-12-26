@@ -6,21 +6,24 @@ include(CTest)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GBM REQUIRED gbm)
-pkg_check_modules(LIBDRM REQUIRED libdrm)
-pkg_check_modules(EGL REQUIRED egl)
+pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
 pkg_check_modules(VULKAN REQUIRED vulkan)
-pkg_check_modules(GLIB REQUIRED glib-2.0)
+pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 pkg_check_modules(GIO REQUIRED gio-2.0)
 pkg_check_modules(GIO_UNIX REQUIRED gio-unix-2.0)
-pkg_check_modules(JSON_GLIB REQUIRED json-glib-1.0)
+pkg_check_modules(JSON_GLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
 
 set(VIVID_PRODUCER_DAEMON_SOURCES
   vivid_producer.c
   vivid_auto_policy.c
+  vivid_frame_clock.c
+  vivid_frame_delivery.c
+  vivid_json.c
   vivid_window_facts.c
   vivid_route_table.c
   vivid_producer_config.c
   vivid_render_layout.c
+  vivid_dmabuf_caps.c
   vivid_dmabuf_negotiation.c
   vivid_unbind_ack_tracker.c
   vivid_renderer_registry.c
@@ -43,7 +46,6 @@ set(VIVID_PRODUCER_DAEMON_INCLUDE_DIRS
 set(VIVID_PRODUCER_DAEMON_PKG_INCLUDE_DIRS
   ${GBM_INCLUDE_DIRS}
   ${LIBDRM_INCLUDE_DIRS}
-  ${EGL_INCLUDE_DIRS}
   ${VULKAN_INCLUDE_DIRS}
   ${GLIB_INCLUDE_DIRS}
   ${GIO_INCLUDE_DIRS}
@@ -54,7 +56,6 @@ set(VIVID_PRODUCER_DAEMON_PKG_INCLUDE_DIRS
 set(VIVID_PRODUCER_DAEMON_CFLAGS
   ${GBM_CFLAGS_OTHER}
   ${LIBDRM_CFLAGS_OTHER}
-  ${EGL_CFLAGS_OTHER}
   ${VULKAN_CFLAGS_OTHER}
   ${GLIB_CFLAGS_OTHER}
   ${GIO_CFLAGS_OTHER}
@@ -65,7 +66,6 @@ set(VIVID_PRODUCER_DAEMON_CFLAGS
 set(VIVID_PRODUCER_DAEMON_LIBS
   ${GBM_LIBRARIES}
   ${LIBDRM_LIBRARIES}
-  ${EGL_LIBRARIES}
   ${VULKAN_LIBRARIES}
   ${GLIB_LIBRARIES}
   ${GIO_LIBRARIES}
@@ -142,6 +142,39 @@ install(
 )
 
 if(BUILD_TESTING)
+  add_executable(vivid_dmabuf_caps_test
+    tests/vivid_dmabuf_caps_test.c
+    vivid_dmabuf_caps.c
+    vivid_dmabuf_negotiation.c
+    vivid_json.c
+  )
+  target_link_libraries(vivid_dmabuf_caps_test PRIVATE PkgConfig::LIBDRM PkgConfig::JSON_GLIB m)
+  add_test(NAME vivid_dmabuf_caps COMMAND vivid_dmabuf_caps_test)
+
+  add_executable(vivid_json_test tests/vivid_json_test.c vivid_json.c)
+  target_link_libraries(vivid_json_test PRIVATE PkgConfig::JSON_GLIB m)
+  add_test(NAME vivid_json COMMAND vivid_json_test)
+
+  add_executable(vivid_producer_config_test
+    tests/vivid_producer_config_test.c vivid_producer_config.c vivid_json.c)
+  target_link_libraries(vivid_producer_config_test PRIVATE PkgConfig::JSON_GLIB m)
+  add_test(NAME vivid_producer_config COMMAND vivid_producer_config_test)
+
+  add_executable(vivid_frame_clock_test tests/vivid_frame_clock_test.c vivid_frame_clock.c)
+  target_link_libraries(vivid_frame_clock_test PRIVATE PkgConfig::GLIB)
+  add_test(NAME vivid_frame_clock COMMAND vivid_frame_clock_test)
+
+  add_executable(vivid_render_layout_test tests/vivid_render_layout_test.c vivid_render_layout.c)
+  target_link_libraries(vivid_render_layout_test PRIVATE PkgConfig::GLIB)
+  add_test(NAME vivid_render_layout COMMAND vivid_render_layout_test)
+
+  add_executable(vivid_route_table_test
+    tests/vivid_route_table_test.c vivid_route_table.c vivid_producer_config.c
+    vivid_auto_policy.c vivid_window_facts.c vivid_json.c)
+  target_include_directories(vivid_route_table_test PRIVATE ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS})
+  target_link_libraries(vivid_route_table_test PRIVATE PkgConfig::JSON_GLIB m)
+  add_test(NAME vivid_route_table COMMAND vivid_route_table_test)
+
   add_executable(vivid_dmabuf_negotiation_test
     tests/vivid_dmabuf_negotiation_test.c
     vivid_dmabuf_negotiation.c
@@ -173,4 +206,30 @@ if(BUILD_TESTING)
   target_link_libraries(vivid_unbind_ack_tracker_test PRIVATE ${GLIB_LIBRARIES})
   add_test(NAME vivid_unbind_ack_tracker COMMAND vivid_unbind_ack_tracker_test)
 
+  add_executable(vivid_renderer_host_lifecycle_test
+    ../renderer_host/tests/vivid_renderer_host_lifecycle_test.c
+    ../renderer_host/vivid_renderer_host.c
+    ../renderer_host/vivid_renderer_transport.c
+  )
+  target_include_directories(vivid_renderer_host_lifecycle_test PRIVATE
+    ${VIVID_PRODUCER_DAEMON_INCLUDE_DIRS}
+    ${GIO_INCLUDE_DIRS}
+  )
+  target_compile_options(vivid_renderer_host_lifecycle_test PRIVATE ${GIO_CFLAGS_OTHER})
+  target_link_libraries(vivid_renderer_host_lifecycle_test PRIVATE ${GIO_LIBRARIES})
+  add_test(NAME vivid_renderer_host_lifecycle COMMAND vivid_renderer_host_lifecycle_test)
+  set_tests_properties(vivid_renderer_host_lifecycle PROPERTIES TIMEOUT 10)
+
+  add_executable(vivid_renderer_frame_pump_test
+    ../renderer_host/tests/vivid_renderer_frame_pump_test.c
+    ../renderer_host/vivid_renderer_frame_pump.c
+  )
+  target_include_directories(vivid_renderer_frame_pump_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../renderer_host
+    ${GLIB_INCLUDE_DIRS}
+  )
+  target_compile_options(vivid_renderer_frame_pump_test PRIVATE ${GLIB_CFLAGS_OTHER})
+  target_link_libraries(vivid_renderer_frame_pump_test PRIVATE ${GLIB_LIBRARIES})
+  add_test(NAME vivid_renderer_frame_pump COMMAND vivid_renderer_frame_pump_test)
+  set_tests_properties(vivid_renderer_frame_pump PROPERTIES TIMEOUT 10)
 endif()

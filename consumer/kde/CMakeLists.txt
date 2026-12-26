@@ -13,11 +13,12 @@ set(CMAKE_AUTOMOC ON)
 include(GNUInstallDirs)
 
 find_package(PkgConfig REQUIRED)
-find_package(Qt6 6.2 REQUIRED COMPONENTS Core DBus Gui Qml Quick)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Core DBus Gui OpenGL Qml Quick)
 find_package(KF6Screen REQUIRED)
 find_package(Vulkan REQUIRED)
 qt_policy(SET QTP0001 NEW)
 pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
+pkg_check_modules(DRM REQUIRED IMPORTED_TARGET libdrm)
 pkg_check_modules(GBM IMPORTED_TARGET gbm)
 pkg_check_modules(GLESV2 REQUIRED IMPORTED_TARGET glesv2)
 pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse)
@@ -106,6 +107,8 @@ configure_file(
     @ONLY
 )
 
+set(VIVID_CONSUMER_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../common")
+
 qt_add_qml_module(vivid-display-qml
     URI ${VIVID_KDE_QML_URI}
     VERSION 1.0
@@ -120,12 +123,16 @@ qt_add_qml_module(vivid-display-qml
         src/qml_module/vivid_media_bridge.hpp
         src/qml_module/vivid_media_bridge.cpp
         src/qml_module/plugin_info.hpp
-        src/qml_module/vivid_kde_vulkan_backend.c
-        src/qml_module/vivid_kde_vulkan_backend.h
-        src/qml_module/vivid_kde_vulkan_blit.c
-        src/qml_module/vivid_kde_vulkan_blit.h
-        src/qml_module/vivid_kde_drm_fourcc.h
         src/qml_module/log_internal.h
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_audio_spectrum.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_drm_sync.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_gbm.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_egl_dmabuf.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_drm_fourcc.h"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_backend.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_backend.h"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_blit.c"
+        "${VIVID_CONSUMER_COMMON_DIR}/vivid_vulkan_blit.h"
     OUTPUT_DIRECTORY
         "${CMAKE_CURRENT_BINARY_DIR}/${_wallpaper_qml_uri_path}"
 )
@@ -134,22 +141,25 @@ target_link_libraries(vivid-display-qml PRIVATE
     Qt6::Core
     Qt6::DBus
     Qt6::Gui
+    Qt6::OpenGL
     Qt6::Qml
     Qt6::Quick
     KF6::Screen
     Vulkan::Vulkan
     ${CMAKE_DL_LIBS}
     PkgConfig::EGL
+    PkgConfig::DRM
     PkgConfig::GLESV2
     PkgConfig::PULSE
     vivid_display_protocol
 )
 if(GBM_FOUND)
     target_link_libraries(vivid-display-qml PRIVATE PkgConfig::GBM)
-    target_compile_definitions(vivid-display-qml PRIVATE VIVID_KDE_HAVE_GBM=1)
+    target_compile_definitions(vivid-display-qml PRIVATE VIVID_HAVE_GBM=1)
 endif()
 target_include_directories(vivid-display-qml PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/qml_module"
+    "${VIVID_CONSUMER_COMMON_DIR}"
     "${VIVID_PROTOCOL_DIR}"
 )
 target_compile_definitions(vivid-display-qml PRIVATE

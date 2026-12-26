@@ -20,9 +20,7 @@ struct WebWorker {
     VividWebProducerBufferSet pool {};
     GThread* frame_thread { nullptr };
     GMutex backend_lock;
-    GMutex state_lock;
     VividRendererFramePump pump;
-    bool locks_initialized { false };
     bool playing { true };
     bool muted { false };
     double volume { 1.0 };
@@ -113,12 +111,10 @@ bool apply_settings_json(WebWorker* worker,
             }
         }
     }
-    g_mutex_lock(&worker->state_lock);
     worker->fps = fps;
     worker->content_fit = content_fit;
     worker->remote_debugging_port =
         static_cast<guint16>(remote_debugging_port);
-    g_mutex_unlock(&worker->state_lock);
     if (allow_properties && json_object_has_member(object, "user-properties")) {
         JsonNode* properties = json_object_get_member(object, "user-properties");
         g_autofree gchar* serialized = json_to_string(properties, FALSE);
@@ -130,10 +126,6 @@ bool apply_settings_json(WebWorker* worker,
 
 bool configure_web(WebWorker* worker, GError** error)
 {
-    g_mutex_lock(&worker->state_lock);
-    const int content_fit = worker->content_fit;
-    const int fps = worker->fps;
-    g_mutex_unlock(&worker->state_lock);
     g_mutex_lock(&worker->backend_lock);
     const gboolean configured = vivid_web_producer_configure(
         worker->producer,
@@ -141,8 +133,8 @@ bool configure_web(WebWorker* worker, GError** error)
         worker->common.properties_json,
         worker->muted,
         worker->volume,
-        content_fit,
-        fps,
+        worker->content_fit,
+        worker->fps,
         worker->common.render_node,
         &worker->common.gpu);
     if (configured)
@@ -211,11 +203,9 @@ gboolean web_initialize(VividRendererHost* host,
 {
     auto* worker = static_cast<WebWorker*>(backend_data);
     g_mutex_init(&worker->backend_lock);
-    g_mutex_init(&worker->state_lock);
     worker->playing =
         (init->playback_flags & VIVID_RENDERER_PLAYBACK_FLAG_PLAYING) != 0;
     vivid_renderer_frame_pump_init(&worker->pump, worker->playing);
-    worker->locks_initialized = true;
     worker->muted =
         (init->playback_flags & VIVID_RENDERER_PLAYBACK_FLAG_MUTED) != 0;
     worker->volume = std::clamp(static_cast<double>(init->volume), 0.0, 1.0);
@@ -273,68 +263,25 @@ bool prepare_web_pool(WebWorker* worker,
         .require_modifier = TRUE,
         .memory_preference = memory_preference(negotiation.memory_source),
     };
-    const gint64 deadline = g_get_monotonic_time() +
-        static_cast<gint64>(VIVID_RENDERER_LIFECYCLE_INIT_TIMEOUT_MS) * 1000;
-    while (g_get_monotonic_time() < deadline) {
-        g_mutex_lock(&worker->backend_lock);
-        const gboolean prepared = vivid_web_producer_prepare_buffers_with_request(
-            worker->producer,
-            negotiation.width,
-            negotiation.height,
-            worker->render_scale,
-            &request,
-            &worker->pool);
-        if (!prepared)
-            vivid_web_producer_request_frame(worker->producer, "worker-negotiation");
-        g_mutex_unlock(&worker->backend_lock);
-        if (prepared)
-            return true;
-        g_usleep(static_cast<gulong>(VIVID_RENDERER_BACKEND_READY_POLL_INTERVAL_MS) *
-                  1000u);
-    }
+    // This call allocates the export ring and waits for CEF browser
+    // creation. A later paint cannot recover a failed allocation.
+    g_mutex_lock(&worker->backend_lock);
+    const gboolean prepared = vivid_web_producer_prepare_buffers_with_request(
+        worker->producer, negotiation.width, negotiation.height, worker->render_scale,
+        &request, &worker->pool);
+    g_mutex_unlock(&worker->backend_lock);
+    if (prepared)
+        return true;
+
     g_set_error(error,
                 G_IO_ERROR,
-                G_IO_ERROR_TIMED_OUT,
-                "web DMA-BUF pool did not become ready for %ux%u modifier=0x%016"
+                G_IO_ERROR_FAILED,
+                "cannot allocate web DMA-BUF pool for %ux%u modifier=0x%016"
                 G_GINT64_MODIFIER "x",
                 negotiation.width,
                 negotiation.height,
                 negotiation.modifier);
     return false;
-}
-
-bool convert_web_pool(const VividWebProducerBufferSet& source,
-                      VividRendererWorkerPool& target)
-{
-    if (source.n_buffers == 0 ||
-        source.n_buffers > VIVID_RENDERER_MAX_POOL_BUFFERS)
-        return false;
-    target = {
-        .width = source.width,
-        .height = source.height,
-        .fourcc = source.fourcc,
-        .modifier = source.modifier,
-        .premultiplied = source.premultiplied,
-        .n_buffers = source.n_buffers,
-    };
-    for (guint32 i = 0; i < source.n_buffers; i++) {
-        const auto& source_buffer = source.buffers[i];
-        auto& target_buffer = target.buffers[i];
-        if (source_buffer.n_planes == 0 ||
-            source_buffer.n_planes > VIVID_RENDERER_MAX_PLANES)
-            return false;
-        target_buffer.index = source_buffer.index;
-        target_buffer.n_planes = source_buffer.n_planes;
-        for (guint32 plane = 0; plane < source_buffer.n_planes; plane++) {
-            target_buffer.planes[plane] = {
-                .fd = source_buffer.planes[plane].fd,
-                .stride = source_buffer.planes[plane].stride,
-                .offset = source_buffer.planes[plane].offset,
-                .size = source_buffer.size,
-            };
-        }
-    }
-    return true;
 }
 
 void web_frame_event(gpointer user_data)
@@ -346,14 +293,9 @@ void web_frame_event(gpointer user_data)
 gpointer web_frame_thread(gpointer user_data)
 {
     auto* worker = static_cast<WebWorker*>(user_data);
-    for (;;) {
-        g_mutex_lock(&worker->state_lock);
-        const int fps = worker->fps;
-        g_mutex_unlock(&worker->state_lock);
-        const gint64 interval_usec = G_USEC_PER_SEC /
-            static_cast<gint64>(std::max(fps, 1));
-        if (!vivid_renderer_frame_pump_wait(&worker->pump, interval_usec))
-            break;
+    // CEF already paces paints at the configured windowless frame rate.
+    // Static pages need no polling between completed paints.
+    while (vivid_renderer_frame_pump_wait(&worker->pump, 0, 0)) {
         VividWebProducerFrame frame {};
         frame.acquire_sync_fd = -1;
         g_mutex_lock(&worker->backend_lock);
@@ -380,12 +322,10 @@ gpointer web_frame_thread(gpointer user_data)
 void stop_frame_thread(WebWorker* worker)
 {
     vivid_renderer_frame_pump_stop(&worker->pump);
-    g_mutex_lock(&worker->state_lock);
-    GThread* thread = worker->frame_thread;
-    worker->frame_thread = nullptr;
-    g_mutex_unlock(&worker->state_lock);
-    if (thread)
-        g_thread_join(thread);
+    if (worker->frame_thread) {
+        g_thread_join(worker->frame_thread);
+        worker->frame_thread = nullptr;
+    }
 }
 
 gboolean web_negotiate(VividRendererHost* host,
@@ -405,25 +345,16 @@ gboolean web_negotiate(VividRendererHost* host,
         !prepare_web_pool(worker, negotiation, error)) {
         return FALSE;
     }
-    VividRendererWorkerPool pool {};
-    if (!convert_web_pool(worker->pool, pool)) {
-        g_set_error_literal(error,
-                            G_IO_ERROR,
-                            G_IO_ERROR_INVALID_DATA,
-                            "web backend produced invalid pool metadata");
-        return FALSE;
-    }
     if (!vivid_renderer_worker_common_publish_pool(&worker->common,
                                                    packet->header.request_id,
                                                    &negotiation,
-                                                   &pool,
+                                                   &worker->pool,
+                                                   TRUE,
                                                    error)) {
         return FALSE;
     }
     vivid_renderer_frame_pump_start(&worker->pump);
-    g_mutex_lock(&worker->state_lock);
     worker->frame_thread = g_thread_new("vivid-web-frame", web_frame_thread, worker);
-    g_mutex_unlock(&worker->state_lock);
     g_mutex_lock(&worker->backend_lock);
     vivid_web_producer_request_frame(worker->producer, "worker-first-frame");
     g_mutex_unlock(&worker->backend_lock);
@@ -448,7 +379,6 @@ gboolean web_runtime(VividRendererHost* host,
         if (!apply_settings_json(worker, json, false, true, error) ||
             !configure_web(worker, error))
             return FALSE;
-        vivid_renderer_frame_pump_notify(&worker->pump);
         break;
     }
     case VIVID_RENDERER_MSG_SET_PLAYBACK: {
@@ -488,27 +418,13 @@ gboolean web_runtime(VividRendererHost* host,
         break;
     }
     case VIVID_RENDERER_MSG_SET_AUDIO_SAMPLES: {
-        const guint32 count = vivid_renderer_wire_read_u32(
-            packet->payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_COUNT_OFFSET);
-        GVariantBuilder builder;
-        g_variant_builder_init(&builder, G_VARIANT_TYPE("ad"));
-        for (guint32 i = 0; i < count; i++) {
-            const float sample = vivid_renderer_wire_read_f32(
-                packet->payload + VIVID_RENDERER_SET_AUDIO_SAMPLES_FIXED_BYTES +
-                static_cast<gsize>(i) * sizeof(float));
-            if (!std::isfinite(sample) || sample < 0.0f) {
-                g_set_error_literal(error,
-                                    G_IO_ERROR,
-                                    G_IO_ERROR_INVALID_DATA,
-                                    "SET_AUDIO_SAMPLES contains an invalid sample");
-                return FALSE;
-            }
-            g_variant_builder_add(&builder, "d", static_cast<double>(sample));
-        }
-        g_autoptr(GVariant) samples =
-            g_variant_ref_sink(g_variant_builder_end(&builder));
+        gfloat samples[VIVID_RENDERER_MAX_AUDIO_SAMPLES];
+        const guint32 count =
+            vivid_renderer_worker_common_read_audio_samples(packet, samples, error);
+        if (count == 0)
+            return FALSE;
         g_mutex_lock(&worker->backend_lock);
-        vivid_web_producer_set_audio_samples(worker->producer, samples);
+        vivid_web_producer_set_audio_samples(worker->producer, samples, count);
         g_mutex_unlock(&worker->backend_lock);
         break;
     }
@@ -580,8 +496,6 @@ void web_shutdown(VividRendererHost* host, gpointer backend_data)
 {
     (void)host;
     auto* worker = static_cast<WebWorker*>(backend_data);
-    if (!worker->locks_initialized)
-        return;
     stop_frame_thread(worker);
     if (worker->producer) {
         g_mutex_lock(&worker->backend_lock);
@@ -595,6 +509,8 @@ void web_shutdown(VividRendererHost* host, gpointer backend_data)
         vivid_renderer_worker_common_clear(&worker->common);
         worker->common_initialized = false;
     }
+    vivid_renderer_frame_pump_clear(&worker->pump);
+    g_mutex_clear(&worker->backend_lock);
 }
 
 } // namespace
@@ -611,12 +527,5 @@ int main(int argc, char** argv)
         .quiesce = web_quiesce,
         .shutdown = web_shutdown,
     };
-    const int result = vivid_renderer_host_run(argc, argv, &backend, &worker);
-    web_shutdown(nullptr, &worker);
-    if (worker.locks_initialized) {
-        vivid_renderer_frame_pump_clear(&worker.pump);
-        g_mutex_clear(&worker.state_lock);
-        g_mutex_clear(&worker.backend_lock);
-    }
-    return result;
+    return vivid_renderer_host_run(argc, argv, &backend, &worker);
 }

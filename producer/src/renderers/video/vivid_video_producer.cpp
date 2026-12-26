@@ -9,12 +9,11 @@
 #include "vivid_gpu_devices.h"
 #include "vivid_producer_frame_route.hpp"
 #include "vivid_video_vulkan_backend.hpp"
+#include "Video/Decode.hpp"
 
-#include <ffnvcodec/dynlink_cuda.h>
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -22,63 +21,25 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 using vivid::producer::DmabufBufferSetView;
 using vivid::producer::ProducerFrameRoute;
+namespace video = wallpaper::video;
 
 namespace
 {
 
-constexpr GstMapFlags kGstMapReadCuda =
-    static_cast<GstMapFlags>(GST_MAP_READ | (GST_MAP_FLAG_LAST << 1));
-constexpr guint32 VIDEO_RELEASE_GATE_TIMEOUT_MSEC = 600u;
-constexpr GstClockTime VIDEO_PAUSED_PREROLL_WAIT_NSEC = 250 * GST_MSECOND;
-constexpr guint64 VIDEO_PLAYING_SAMPLE_STARVATION_RECOVERY_USEC = 1500ull * 1000ull;
 constexpr guint64 VIDEO_PLAYING_SAMPLE_RECOVERY_COOLDOWN_USEC = 3000ull * 1000ull;
 
-extern "C" {
-typedef struct _GstCudaMemory GstCudaMemory;
-typedef struct _GstCudaContext GstCudaContext;
-typedef struct _GstCudaStream GstCudaStream;
-
-gboolean gst_cuda_load_library(void);
-gboolean gst_is_cuda_memory(GstMemory* mem);
-GstCudaStream* gst_cuda_memory_get_stream(GstCudaMemory* mem);
-CUstream gst_cuda_stream_get_handle(GstCudaStream* stream);
-gboolean gst_cuda_context_push(GstCudaContext* ctx);
-gboolean gst_cuda_context_pop(CUcontext* cuda_ctx);
-
-CUresult CUDAAPI CuGetErrorName(CUresult error, const char** pStr);
-CUresult CUDAAPI CuInit(unsigned int Flags);
-CUresult CUDAAPI CuDeviceGetCount(int* count);
-CUresult CUDAAPI CuDeviceGet(CUdevice* device, int ordinal);
-CUresult CUDAAPI CuDeviceGetAttribute(int* pi, CUdevice_attribute attrib, CUdevice dev);
-CUresult CUDAAPI CuModuleLoadData(CUmodule* module, const void* image);
-CUresult CUDAAPI CuModuleUnload(CUmodule module);
-CUresult CUDAAPI CuModuleGetFunction(CUfunction* hfunc, CUmodule hmod, const char* name);
-CUresult CUDAAPI CuLaunchKernel(CUfunction f,
-                                unsigned int gridDimX,
-                                unsigned int gridDimY,
-                                unsigned int gridDimZ,
-                                unsigned int blockDimX,
-                                unsigned int blockDimY,
-                                unsigned int blockDimZ,
-                                unsigned int sharedMemBytes,
-                                CUstream hStream,
-                                void** kernelParams,
-                                void** extra);
-CUresult CUDAAPI CuStreamSynchronize(CUstream hStream);
-CUresult CUDAAPI CuCtxSynchronize(void);
-}
-
+#ifdef WP_VIDEO_HAS_CUDA
 /*
  * CUDA conversion stays in the producer because it is part of the video sample
- * upload path: NVDEC gives NV12 CUDAMemory, this kernel scales/crops into the
+ * upload path: NVDEC gives NV12 or P010 CUDAMemory, this kernel scales/crops into the
  * backend-owned transfer buffer, and the Vulkan backend publishes that buffer
  * into the stable DMA-BUF ring.
  *
@@ -99,12 +60,12 @@ CUresult CUDAAPI CuCtxSynchronize(void);
  * fixed-point terms of the limited/full range YCbCr->RGB matrix chosen by the
  * host from the stream's colorimetry.
  */
-constexpr char kNv12ToRgbaScaleCudaPtx[] = R"ptx(
+constexpr char kYuv420ToRgbaScaleCudaPtx[] = R"ptx(
 .version 6.0
 .target sm_52
 .address_size 64
 
-.visible .entry VividNv12ToRgbaScale(
+.visible .entry VividYuv420ToRgbaScale(
     .param .u64 y_plane_param,
     .param .u64 uv_plane_param,
     .param .u64 rgba_param,
@@ -135,7 +96,9 @@ constexpr char kNv12ToRgbaScaleCudaPtx[] = R"ptx(
     .param .s32 r_v_param,
     .param .s32 g_u_param,
     .param .s32 g_v_param,
-    .param .s32 b_u_param
+    .param .s32 b_u_param,
+    .param .u32 sample_bytes_param,
+    .param .u32 channel_order_param
 )
 {
     .reg .pred %p<16>;
@@ -173,6 +136,8 @@ constexpr char kNv12ToRgbaScaleCudaPtx[] = R"ptx(
     ld.param.s32 %r110, [g_u_param];
     ld.param.s32 %r111, [g_v_param];
     ld.param.s32 %r112, [b_u_param];
+    ld.param.u32 %r122, [sample_bytes_param];
+    cvt.u64.u32 %rd24, %r122;
 
     mov.u32 %r16, %ctaid.x;
     mov.u32 %r17, %ntid.x;
@@ -320,6 +285,8 @@ LOOP_X:
     min.u32 %r52, %r52, %r48;
     sub.u32 %r56, %r36, %r51;
 
+    mul.lo.u32 %r30, %r30, %r122;
+    mul.lo.u32 %r32, %r32, %r122;
     add.u32 %r40, %r118, %r30;
     cvt.u64.u32 %rd21, %r40;
     add.u64 %rd21, %rd1, %rd21;
@@ -349,29 +316,31 @@ LOOP_X:
 
     shl.b32 %r58, %r50, 1;
     shl.b32 %r59, %r52, 1;
+    mul.lo.u32 %r58, %r58, %r122;
+    mul.lo.u32 %r59, %r59, %r122;
     add.u32 %r60, %r120, %r58;
     cvt.u64.u32 %rd22, %r60;
     add.u64 %rd22, %rd2, %rd22;
     ld.global.u8 %r61, [%rd22];
-    add.u64 %rd23, %rd22, 1;
+    add.u64 %rd23, %rd22, %rd24;
     ld.global.u8 %r62, [%rd23];
     add.u32 %r60, %r120, %r59;
     cvt.u64.u32 %rd22, %r60;
     add.u64 %rd22, %rd2, %rd22;
     ld.global.u8 %r63, [%rd22];
-    add.u64 %rd23, %rd22, 1;
+    add.u64 %rd23, %rd22, %rd24;
     ld.global.u8 %r64, [%rd23];
     add.u32 %r60, %r121, %r58;
     cvt.u64.u32 %rd22, %r60;
     add.u64 %rd22, %rd2, %rd22;
     ld.global.u8 %r65, [%rd22];
-    add.u64 %rd23, %rd22, 1;
+    add.u64 %rd23, %rd22, %rd24;
     ld.global.u8 %r66, [%rd23];
     add.u32 %r60, %r121, %r59;
     cvt.u64.u32 %rd22, %r60;
     add.u64 %rd22, %rd2, %rd22;
     ld.global.u8 %r67, [%rd22];
-    add.u64 %rd23, %rd22, 1;
+    add.u64 %rd23, %rd22, %rd24;
     ld.global.u8 %r68, [%rd23];
 
     mul.lo.u32 %r69, %r61, %r56;
@@ -454,42 +423,22 @@ STORE:
     mad.lo.u32 %r91, %r21, %r7, %r90;
     cvt.u64.u32 %rd30, %r91;
     add.u64 %rd30, %rd3, %rd30;
-    st.global.u8 [%rd30], %r84;
-    add.u64 %rd31, %rd30, 1;
-    st.global.u8 [%rd31], %r85;
-    add.u64 %rd31, %rd30, 2;
-    st.global.u8 [%rd31], %r87;
-    add.u64 %rd31, %rd30, 3;
-    mov.u32 %r92, 255;
-    st.global.u8 [%rd31], %r92;
+    ld.param.u32 %r93, [channel_order_param];
+    prmt.b32 %r90, %r84, %r85, 0x4040;
+    prmt.b32 %r91, %r87, 255, 0x4040;
+    prmt.b32 %r92, %r90, %r91, %r93;
+    st.global.u32 [%rd30], %r92;
 
 DONE:
     ret;
 }
 )ptx";
+#endif
 
 const char*
 bool_to_string(bool value)
 {
     return value ? "true" : "false";
-}
-
-bool
-gpu_device_equal(const VividGpuDevice& a, const VividGpuDevice& b)
-{
-    return std::strcmp(a.render_node, b.render_node) == 0 &&
-        std::strcmp(a.name, b.name) == 0 &&
-        std::strcmp(a.pci_address, b.pci_address) == 0 &&
-        a.vendor_id == b.vendor_id &&
-        a.drm_render_major == b.drm_render_major &&
-        a.drm_render_minor == b.drm_render_minor &&
-        std::memcmp(a.uuid, b.uuid, sizeof(a.uuid)) == 0 &&
-        std::memcmp(a.driver_uuid, b.driver_uuid, sizeof(a.driver_uuid)) == 0 &&
-        a.is_discrete == b.is_discrete &&
-        a.scene_dmabuf_n_caps == b.scene_dmabuf_n_caps &&
-        std::memcmp(a.scene_dmabuf_caps,
-                    b.scene_dmabuf_caps,
-                    sizeof(a.scene_dmabuf_caps[0]) * a.scene_dmabuf_n_caps) == 0;
 }
 
 const char*
@@ -502,437 +451,6 @@ const char*
 gst_state_change_name(GstStateChangeReturn result)
 {
     return gst_element_state_change_return_get_name(result);
-}
-
-const char*
-cuda_error_name(CUresult result)
-{
-    const char* name = nullptr;
-    if (CuGetErrorName(result, &name) == CUDA_SUCCESS && name != nullptr)
-        return name;
-    return "unknown";
-}
-
-bool
-ensure_cuda_driver_initialized(std::string& diagnostic)
-{
-    /*
-     * NVDEC same-GPU proof uses the CUDA driver API to map the selected DRM
-     * render node's PCI address to a CUDA ordinal. cuDeviceGetCount() is not
-     * guaranteed to initialize the driver implicitly, so make the boundary
-     * explicit and report the real driver failure if initialization is blocked.
-     */
-    const CUresult result = CuInit(0);
-    if (result == CUDA_SUCCESS)
-        return true;
-
-    diagnostic = std::string("cuInit failed: ") + cuda_error_name(result);
-    return false;
-}
-
-std::optional<guint>
-cuda_device_id_for_pci_address(const char* pci_address, std::string& diagnostic)
-{
-    unsigned int domain = 0;
-    unsigned int bus = 0;
-    unsigned int device = 0;
-    unsigned int function = 0;
-    if (!pci_address || std::sscanf(pci_address,
-                                    "%x:%x:%x.%x",
-                                    &domain,
-                                    &bus,
-                                    &device,
-                                    &function) != 4) {
-        diagnostic = std::string("invalid PCI address '") +
-            (pci_address && *pci_address ? pci_address : "(empty)") + "'";
-        return std::nullopt;
-    }
-
-    if (!ensure_cuda_driver_initialized(diagnostic))
-        return std::nullopt;
-
-    int count = 0;
-    CUresult result = CuDeviceGetCount(&count);
-    if (result != CUDA_SUCCESS) {
-        diagnostic = std::string("cuDeviceGetCount failed: ") + cuda_error_name(result);
-        return std::nullopt;
-    }
-
-    for (int ordinal = 0; ordinal < count; ordinal++) {
-        CUdevice cuda_device = 0;
-        result = CuDeviceGet(&cuda_device, ordinal);
-        if (result != CUDA_SUCCESS)
-            continue;
-
-        int cuda_domain = 0;
-        int cuda_bus = 0;
-        int cuda_device_number = 0;
-        if (CuDeviceGetAttribute(&cuda_domain,
-                                 CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID,
-                                 cuda_device) != CUDA_SUCCESS ||
-            CuDeviceGetAttribute(&cuda_bus,
-                                 CU_DEVICE_ATTRIBUTE_PCI_BUS_ID,
-                                 cuda_device) != CUDA_SUCCESS ||
-            CuDeviceGetAttribute(&cuda_device_number,
-                                 CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID,
-                                 cuda_device) != CUDA_SUCCESS) {
-            continue;
-        }
-
-        if (static_cast<unsigned int>(cuda_domain) == domain &&
-            static_cast<unsigned int>(cuda_bus) == bus &&
-            static_cast<unsigned int>(cuda_device_number) == device) {
-            return static_cast<guint>(ordinal);
-        }
-    }
-
-    char message[128] = {0};
-    std::snprintf(message,
-                  sizeof(message),
-                  "no CUDA device matches PCI %04x:%02x:%02x.%x",
-                  domain,
-                  bus,
-                  device,
-                  function);
-    diagnostic = message;
-    return std::nullopt;
-}
-
-std::optional<guint>
-cuda_device_id_from_context(GstCudaContext* cuda_context)
-{
-    if (!cuda_context ||
-        !g_object_class_find_property(G_OBJECT_GET_CLASS(cuda_context), "cuda-device-id")) {
-        return std::nullopt;
-    }
-
-    guint cuda_device_id = G_MAXUINT;
-    g_object_get(cuda_context, "cuda-device-id", &cuda_device_id, nullptr);
-    if (cuda_device_id == G_MAXUINT)
-        return std::nullopt;
-    return cuda_device_id;
-}
-
-bool
-cuda_context_matches_expected(GstCudaContext* cuda_context,
-                              int             expected_cuda_device_id,
-                              const char*     owner_label)
-{
-    if (expected_cuda_device_id < 0)
-        return true;
-
-    const std::optional<guint> actual = cuda_device_id_from_context(cuda_context);
-    if (!actual.has_value()) {
-        g_warning("%s: CUDA context has no readable cuda-device-id; refusing "
-                  "NVIDIA decode because the selected GPU cannot be proven",
-                  owner_label ? owner_label : "VividVideoProducer");
-        return false;
-    }
-
-    if (actual.value() != static_cast<guint>(expected_cuda_device_id)) {
-        g_warning("%s: CUDA context device mismatch expected=%d actual=%u; "
-                  "refusing cross-GPU NVIDIA decode",
-                  owner_label ? owner_label : "VividVideoProducer",
-                  expected_cuda_device_id,
-                  actual.value());
-        return false;
-    }
-
-    return true;
-}
-
-bool
-decoder_element_matches_expected_cuda_device(GstElement* decoder,
-                                             int         expected_cuda_device_id)
-{
-    if (expected_cuda_device_id < 0)
-        return true;
-
-    if (!decoder ||
-        !g_object_class_find_property(G_OBJECT_GET_CLASS(decoder), "cuda-device-id")) {
-        g_warning("VividVideoProducer: NVIDIA decoder exposes no cuda-device-id; "
-                  "refusing decode because selected GPU cannot be proven");
-        return false;
-    }
-
-    guint actual_cuda_device_id = G_MAXUINT;
-    g_object_get(decoder, "cuda-device-id", &actual_cuda_device_id, nullptr);
-    if (actual_cuda_device_id != static_cast<guint>(expected_cuda_device_id)) {
-        g_warning("VividVideoProducer: NVIDIA decoder CUDA device mismatch "
-                  "expected=%d actual=%u; refusing cross-GPU decode",
-                  expected_cuda_device_id,
-                  actual_cuda_device_id);
-        return false;
-    }
-    return true;
-}
-
-guint
-element_factory_rank(const char* name)
-{
-    GstElementFactory* factory = gst_element_factory_find(name);
-    if (!factory)
-        return GST_RANK_NONE;
-    const guint rank = gst_plugin_feature_get_rank(GST_PLUGIN_FEATURE(factory));
-    gst_object_unref(factory);
-    return rank;
-}
-
-bool
-has_element_factory(const char* name)
-{
-    GstElementFactory* factory = gst_element_factory_find(name);
-    if (!factory)
-        return false;
-    gst_object_unref(factory);
-    return true;
-}
-
-bool
-ends_with(std::string_view value, std::string_view suffix)
-{
-    return value.size() >= suffix.size() &&
-        value.substr(value.size() - suffix.size(), suffix.size()) == suffix;
-}
-
-enum class VideoCodecKind
-{
-    Unknown,
-    H264,
-    Mpeg4,
-};
-
-const char*
-video_codec_kind_name(VideoCodecKind kind)
-{
-    switch (kind) {
-    case VideoCodecKind::H264:
-        return "h264";
-    case VideoCodecKind::Mpeg4:
-        return "mpeg4-part2";
-    case VideoCodecKind::Unknown:
-        break;
-    }
-    return "unknown";
-}
-
-VideoCodecKind
-video_codec_kind_from_caps(const GstCaps* caps)
-{
-    if (!caps || gst_caps_is_empty(caps) || gst_caps_is_any(caps))
-        return VideoCodecKind::Unknown;
-
-    const GstStructure* structure = gst_caps_get_structure(caps, 0);
-    const char* name = structure ? gst_structure_get_name(structure) : nullptr;
-    if (!name)
-        return VideoCodecKind::Unknown;
-
-    if (g_str_equal(name, "video/x-h264"))
-        return VideoCodecKind::H264;
-
-    if (g_str_equal(name, "video/mpeg")) {
-        gint mpegversion = 0;
-        gboolean systemstream = TRUE;
-        if (gst_structure_get_int(structure, "mpegversion", &mpegversion) &&
-            mpegversion == 4 &&
-            gst_structure_get_boolean(structure, "systemstream", &systemstream) &&
-            !systemstream)
-            return VideoCodecKind::Mpeg4;
-    }
-
-    return VideoCodecKind::Unknown;
-}
-
-void
-set_plugin_decoder_ranks(const char* plugin_name, guint rank, bool use_stateless)
-{
-    GstRegistry* registry = gst_registry_get();
-    if (!registry)
-        return;
-
-    GList* features = gst_registry_get_feature_list_by_plugin(registry, plugin_name);
-    for (GList* it = features; it; it = it->next) {
-        GstPluginFeature* feature = GST_PLUGIN_FEATURE(it->data);
-        if (!feature)
-            continue;
-
-        const char* name = gst_plugin_feature_get_name(feature);
-        if (!name)
-            continue;
-
-        std::string_view feature_name(name);
-        if (!ends_with(feature_name, "dec") && !ends_with(feature_name, "postproc"))
-            continue;
-
-        const bool is_stateless = feature_name.find("sl") != std::string_view::npos;
-        if (is_stateless != use_stateless)
-            continue;
-
-        if (gst_plugin_feature_get_rank(feature) != rank)
-            gst_plugin_feature_set_rank(feature, rank);
-    }
-    gst_plugin_feature_list_free(features);
-}
-
-bool
-load_decoder_plugin_factories(const char* plugin_name)
-{
-    /*
-     * Hardware decoder factories are created by the plugin's process-local
-     * driver probe. Registry metadata can identify the plugin without exposing
-     * the VA or CUDA elements available to this renderer process, so ranking
-     * those factories before loading the selected plugin can incorrectly make
-     * a working GPU decoder appear unavailable. Loading here performs the
-     * probe before rank selection without scanning directories or changing GPU
-     * policy; the selected VA render node or CUDA device is still verified by
-     * the existing decoder checks below.
-     */
-    GstPlugin* plugin = gst_plugin_load_by_name(plugin_name);
-    if (!plugin) {
-        g_warning("VividVideoProducer: failed to load GStreamer plugin %s",
-                  plugin_name);
-        return false;
-    }
-
-    GstRegistry* registry = gst_registry_get();
-    GList* features = registry
-        ? gst_registry_get_feature_list_by_plugin(registry, plugin_name)
-        : nullptr;
-    const guint feature_count = g_list_length(features);
-    g_message("VividVideoProducer: loaded decoder plugin=%s version=%s "
-              "filename=%s features=%u",
-              gst_plugin_get_name(plugin),
-              gst_plugin_get_version(plugin),
-              gst_plugin_get_filename(plugin) ? gst_plugin_get_filename(plugin)
-                                              : "(unknown)",
-              feature_count);
-    gst_plugin_feature_list_free(features);
-    gst_object_unref(plugin);
-    return true;
-}
-
-std::string
-va_element_factory_name(const char* render_node, const char* element_suffix)
-{
-    const std::string_view node = render_node ? render_node : "";
-    constexpr std::string_view default_node = "/dev/dri/renderD128";
-    if (node.empty() || node == default_node)
-        return std::string("va") + element_suffix;
-
-    const auto slash = node.rfind('/');
-    const std::string_view basename =
-        slash == std::string_view::npos ? node : node.substr(slash + 1);
-    return std::string("va").append(basename).append(element_suffix);
-}
-
-std::vector<std::string>
-va_element_factory_candidates(const char* render_node, const char* element_suffix)
-{
-    std::vector<std::string> candidates;
-    const std::string node_factory = va_element_factory_name(render_node, element_suffix);
-    candidates.push_back(node_factory);
-    const std::string plain_factory = std::string("va") + element_suffix;
-    if (plain_factory != node_factory)
-        candidates.push_back(plain_factory);
-    return candidates;
-}
-
-std::string
-element_device_path(const char* factory_name)
-{
-    GstElement* element = gst_element_factory_make(factory_name, nullptr);
-    if (!element)
-        return {};
-
-    std::string path;
-    if (g_object_class_find_property(G_OBJECT_GET_CLASS(element), "device-path")) {
-        gchar* raw_path = nullptr;
-        g_object_get(element, "device-path", &raw_path, nullptr);
-        if (raw_path) {
-            path = raw_path;
-            g_free(raw_path);
-        }
-    }
-    gst_object_unref(element);
-    return path;
-}
-
-struct VaElementSelection
-{
-    std::string factory_name;
-    std::string device_path;
-    guint rank { GST_RANK_NONE };
-};
-
-std::optional<VaElementSelection>
-select_va_element_factory_for_render_node(const char* render_node,
-                                          const char* element_suffix,
-                                          bool        require_positive_rank,
-                                          std::string& diagnostic)
-{
-    const std::string selected_node = render_node && *render_node ? render_node : "";
-    std::vector<std::string> details;
-
-    if (selected_node.empty()) {
-        diagnostic = "selected render-node is empty";
-        return std::nullopt;
-    }
-
-    /*
-     * The va plugin does not always name the selected render node as
-     * "varenderDxxx...": on machines where only one VA device is exposed, the
-     * plain "vah264dec"/"vapostproc" factories can point at /dev/dri/renderD129.
-     * Validate the readable "device-path" property before accepting any factory
-     * so a convenient plain name cannot silently decode on a different GPU.
-     */
-    for (const std::string& candidate :
-         va_element_factory_candidates(render_node, element_suffix)) {
-        const guint rank = element_factory_rank(candidate.c_str());
-        const std::string device_path = element_device_path(candidate.c_str());
-        gchar* detail = g_strdup_printf("%s(rank=%u device-path=%s)",
-                                        candidate.c_str(),
-                                        rank,
-                                        device_path.empty() ? "(none)" : device_path.c_str());
-        details.emplace_back(detail ? detail : "");
-        g_free(detail);
-
-        if (!has_element_factory(candidate.c_str()))
-            continue;
-        if (require_positive_rank && rank == GST_RANK_NONE)
-            continue;
-        if (device_path != selected_node)
-            continue;
-        return VaElementSelection {
-            .factory_name = candidate,
-            .device_path = device_path,
-            .rank = rank,
-        };
-    }
-
-    diagnostic.clear();
-    for (std::size_t i = 0; i < details.size(); i++) {
-        if (i > 0)
-            diagnostic += ", ";
-        diagnostic += details[i];
-    }
-    return std::nullopt;
-}
-
-bool
-is_cuda_transfer_path(VideoFrameTransferPath path)
-{
-    return path == VideoFrameTransferPath::CudaNv12;
-}
-
-const char*
-video_transfer_path_name(VideoFrameTransferPath path)
-{
-    switch (path) {
-    case VideoFrameTransferPath::CudaNv12: return "cuda-nv12-to-vulkan-dmabuf";
-    case VideoFrameTransferPath::VaMemoryBgra: return "va-bgra-to-vulkan-dmabuf";
-    case VideoFrameTransferPath::None: return "none";
-    }
-    return "none";
 }
 
 VideoFillMode
@@ -976,18 +494,11 @@ video_export_memory_from_request(VividVideoProducerDmaBufMemoryPreference prefer
         : VividVideoVulkanExportMemory::HostVisible;
 }
 
-guint32
-video_target_fourcc_for_transfer_path(VideoFrameTransferPath)
-{
-    return DRM_FORMAT_ABGR8888;
-}
-
 VividVideoVulkanExportRequest
-video_export_request_from_abi(const VividVideoProducerDmaBufRequest* request,
-                              VideoFrameTransferPath transfer_path)
+video_export_request_from_abi(const VividVideoProducerDmaBufRequest* request)
 {
     VividVideoVulkanExportRequest export_request;
-    export_request.fourcc = video_target_fourcc_for_transfer_path(transfer_path);
+    export_request.fourcc = DRM_FORMAT_ABGR8888;
     export_request.modifier = DRM_FORMAT_MOD_LINEAR;
     export_request.plane_count = 1;
     export_request.require_modifier = true;
@@ -995,7 +506,7 @@ video_export_request_from_abi(const VividVideoProducerDmaBufRequest* request,
     if (request) {
         export_request.fourcc = request->fourcc != 0
             ? request->fourcc
-            : video_target_fourcc_for_transfer_path(transfer_path);
+            : DRM_FORMAT_ABGR8888;
         export_request.modifier = request->require_modifier
             ? request->modifier
             : DRM_FORMAT_MOD_LINEAR;
@@ -1031,34 +542,6 @@ struct VideoFitParameters
 
 constexpr uint32_t kVideoMaxTapsPerAxis = 8;
 
-/*
- * YCbCr -> RGB terms handed to the CUDA kernel as 8.8 fixed point, derived from
- * the stream's colorimetry, plus the chroma sample offsets in 16.16 luma units.
- */
-struct VideoColorParameters
-{
-    int32_t y_offset { 16 };
-    int32_t y_scale { 298 };
-    int32_t r_v { 459 };
-    int32_t g_u { 55 };
-    int32_t g_v { 136 };
-    int32_t b_u { 541 };
-    uint32_t chroma_off_x_fp { 0 };
-    uint32_t chroma_off_y_fp { 1u << 15 };
-    const char* matrix_name { "bt709" };
-    const char* range_name { "limited" };
-    const char* chroma_site_name { "mpeg2" };
-};
-
-uint32_t
-clamped_round_to_u32(double value, uint32_t minimum, uint32_t maximum)
-{
-    if (!std::isfinite(value))
-        return minimum;
-    value = std::clamp(value, static_cast<double>(minimum), static_cast<double>(maximum));
-    return static_cast<uint32_t>(std::llround(value));
-}
-
 uint32_t
 double_to_fixed_16(double value, gboolean allow_zero)
 {
@@ -1080,48 +563,16 @@ compute_video_fit_parameters(VideoFillMode mode,
                              uint32_t dst_width,
                              uint32_t dst_height)
 {
+    const auto fit = compute_video_placement(mode, src_width, src_height, dst_width, dst_height);
     VideoFitParameters params;
-    src_width = std::max(src_width, 1u);
-    src_height = std::max(src_height, 1u);
-    dst_width = std::max(dst_width, 1u);
-    dst_height = std::max(dst_height, 1u);
-
-    double src_x = 0.0;
-    double src_y = 0.0;
-    double sample_width = static_cast<double>(src_width);
-    double sample_height = static_cast<double>(src_height);
-    params.draw_width = dst_width;
-    params.draw_height = dst_height;
-
-    const double src_aspect = sample_width / sample_height;
-    const double dst_aspect =
-        static_cast<double>(dst_width) / static_cast<double>(dst_height);
-
-    if (mode == VideoFillMode::Fill) {
-        double scale = std::min(static_cast<double>(dst_width) / sample_width,
-                                static_cast<double>(dst_height) / sample_height);
-        params.draw_width =
-            clamped_round_to_u32(sample_width * scale, 1, dst_width);
-        params.draw_height =
-            clamped_round_to_u32(sample_height * scale, 1, dst_height);
-        params.dst_x = (dst_width - params.draw_width) / 2u;
-        params.dst_y = (dst_height - params.draw_height) / 2u;
-    } else if (mode == VideoFillMode::Cover) {
-        if (src_aspect > dst_aspect) {
-            sample_width = static_cast<double>(src_height) * dst_aspect;
-            sample_width = std::clamp(sample_width, 1.0, static_cast<double>(src_width));
-            src_x = (static_cast<double>(src_width) - sample_width) * 0.5;
-        } else {
-            sample_height = static_cast<double>(src_width) / dst_aspect;
-            sample_height = std::clamp(sample_height, 1.0, static_cast<double>(src_height));
-            src_y = (static_cast<double>(src_height) - sample_height) * 0.5;
-        }
-    }
-
-    params.src_x0_fp = double_to_fixed_16(src_x, TRUE);
-    params.src_y0_fp = double_to_fixed_16(src_y, TRUE);
-    params.step_x_fp = double_to_fixed_16(sample_width / params.draw_width, FALSE);
-    params.step_y_fp = double_to_fixed_16(sample_height / params.draw_height, FALSE);
+    params.dst_x = fit.dst_x;
+    params.dst_y = fit.dst_y;
+    params.draw_width = fit.draw_width;
+    params.draw_height = fit.draw_height;
+    params.src_x0_fp = double_to_fixed_16(fit.src_x, TRUE);
+    params.src_y0_fp = double_to_fixed_16(fit.src_y, TRUE);
+    params.step_x_fp = double_to_fixed_16(fit.sample_width / fit.draw_width, FALSE);
+    params.step_y_fp = double_to_fixed_16(fit.sample_height / fit.draw_height, FALSE);
 
     const auto taps_for_step = [](uint32_t step_fp) {
         const uint32_t taps = (step_fp + (2u << 16) - 1u) / (2u << 16);
@@ -1136,6 +587,7 @@ compute_video_fit_parameters(VideoFillMode mode,
     return params;
 }
 
+#ifdef WP_VIDEO_HAS_CUDA
 const char*
 video_color_matrix_name(GstVideoColorMatrix matrix)
 {
@@ -1149,786 +601,102 @@ video_color_matrix_name(GstVideoColorMatrix matrix)
     }
 }
 
-/*
- * The decoder's caps carry the stream colorimetry; GStreamer leaves the fields
- * UNKNOWN when the bitstream does not signal them, in which case the same
- * defaults GStreamer's own converters apply are used: BT.709 for HD sizes and
- * BT.601 below that, limited range, and MPEG-2 style chroma siting (chroma
- * co-sited with even luma columns, centred between luma rows).
- */
-VideoColorParameters
-compute_video_color_parameters(const GstVideoInfo& info)
+const char*
+video_chroma_site_name(const video::YuvConversion& color)
 {
-    VideoColorParameters params;
-
-    GstVideoColorMatrix matrix = info.colorimetry.matrix;
-    if (matrix == GST_VIDEO_COLOR_MATRIX_UNKNOWN || matrix == GST_VIDEO_COLOR_MATRIX_RGB) {
-        matrix = GST_VIDEO_INFO_HEIGHT(&info) > 576 ? GST_VIDEO_COLOR_MATRIX_BT709
-                                                    : GST_VIDEO_COLOR_MATRIX_BT601;
-    }
-    double kr = 0.2126;
-    double kb = 0.0722;
-    switch (matrix) {
-    case GST_VIDEO_COLOR_MATRIX_BT601:
-        kr = 0.299;
-        kb = 0.114;
-        break;
-    case GST_VIDEO_COLOR_MATRIX_BT2020:
-        kr = 0.2627;
-        kb = 0.0593;
-        break;
-    case GST_VIDEO_COLOR_MATRIX_SMPTE240M:
-        kr = 0.212;
-        kb = 0.087;
-        break;
-    case GST_VIDEO_COLOR_MATRIX_FCC:
-        kr = 0.30;
-        kb = 0.11;
-        break;
-    default:
-        break;
-    }
-    const double kg = 1.0 - kr - kb;
-
-    const bool full_range = info.colorimetry.range == GST_VIDEO_COLOR_RANGE_0_255;
-    const double luma_scale = full_range ? 1.0 : 255.0 / 219.0;
-    const double chroma_scale = full_range ? 1.0 : 255.0 / 224.0;
-    const auto fixed_8_8 = [](double value) {
-        return static_cast<int32_t>(std::llround(value * 256.0));
-    };
-    params.y_offset = full_range ? 0 : 16;
-    params.y_scale = fixed_8_8(luma_scale);
-    params.r_v = fixed_8_8(2.0 * (1.0 - kr) * chroma_scale);
-    params.g_u = fixed_8_8(2.0 * kb * (1.0 - kb) / kg * chroma_scale);
-    params.g_v = fixed_8_8(2.0 * kr * (1.0 - kr) / kg * chroma_scale);
-    params.b_u = fixed_8_8(2.0 * (1.0 - kb) * chroma_scale);
-    params.matrix_name = video_color_matrix_name(matrix);
-    params.range_name = full_range ? "full" : "limited";
-
-    /*
-     * A co-sited chroma sample sits on luma sample 2j, a non-co-sited one half
-     * way between 2j and 2j+1; the kernel subtracts the offset before halving
-     * the luma coordinate, so co-sited means 0 and centred means 0.5 luma.
-     */
-    GstVideoChromaSite site = info.chroma_site;
-    if (site == GST_VIDEO_CHROMA_SITE_UNKNOWN)
-        site = GST_VIDEO_CHROMA_SITE_MPEG2;
-    const bool h_cosited = (site & GST_VIDEO_CHROMA_SITE_H_COSITED) != 0;
-    const bool v_cosited = (site & GST_VIDEO_CHROMA_SITE_V_COSITED) != 0;
-    params.chroma_off_x_fp = h_cosited ? 0u : (1u << 15);
-    params.chroma_off_y_fp = v_cosited ? 0u : (1u << 15);
-    if (h_cosited && v_cosited)
-        params.chroma_site_name = "dv";
-    else if (h_cosited)
-        params.chroma_site_name = "mpeg2";
-    else if (v_cosited)
-        params.chroma_site_name = "v-cosited";
-    else
-        params.chroma_site_name = "jpeg";
-    return params;
+    if (!color.chroma_off_x_fp)
+        return color.chroma_off_y_fp ? "mpeg2" : "dv";
+    return color.chroma_off_y_fp ? "jpeg" : "v-cosited";
 }
+#endif
 
-void
-configure_decoder_ranks(VividGpuDecoderRoute route)
+// The demuxer emits its pad signals on the streaming thread. Only the
+// requested gain and the live volume control cross into the renderer thread.
+class VideoAudio
 {
-    constexpr guint preferred_rank = GST_RANK_PRIMARY + 4;
-
-    if (route == VIVID_GPU_DECODER_ROUTE_VA) {
-        load_decoder_plugin_factories("va");
-        set_plugin_decoder_ranks("va", preferred_rank, false);
-        set_plugin_decoder_ranks("nvcodec", GST_RANK_NONE, false);
-        set_plugin_decoder_ranks("nvcodec", GST_RANK_NONE, true);
-        return;
+public:
+    void set_level(bool muted, double volume)
+    {
+        std::lock_guard lock(mutex_);
+        gain_ = muted ? 0.0 : std::clamp(volume, 0.0, 1.0);
+        if (volume_)
+            g_object_set(volume_, "volume", gain_, nullptr);
     }
 
-    /*
-     * NVIDIA route: stateful nvh264dec is the stable default, the stateless
-     * decoder stays enabled one rank below as an alternate decoder for the
-     * same selected CUDA device when the stateful element is missing from this
-     * nvcodec build.
-     */
-    load_decoder_plugin_factories("nvcodec");
-    set_plugin_decoder_ranks("va", GST_RANK_NONE, false);
-    set_plugin_decoder_ranks("nvcodec", preferred_rank + 1, false);
-    set_plugin_decoder_ranks("nvcodec", preferred_rank, true);
-}
+    void listen(GstElement* pipeline)
+    {
+        g_autoptr(GstElement) demux = gst_bin_get_by_name(GST_BIN(pipeline), "demux");
+        g_signal_connect(demux, "pad-added", G_CALLBACK(pad_added), this);
+    }
 
-constexpr const char* kCudaNv12SinkCaps =
-    "video/x-raw(memory:CUDAMemory),format=(string)NV12";
-constexpr const char* kVaBgraSinkCaps =
-    "video/x-raw(memory:VAMemory),format=(string)BGRA";
+    // Called after the pipeline reaches NULL and its streaming tasks stop.
+    void reset() { gst_clear_object(&volume_); }
 
-struct VideoDecoderSelection
-{
-    VideoFrameTransferPath transfer_path { VideoFrameTransferPath::None };
-    std::string decoder_factory;
-    std::string parser_factory;
-    std::string postproc_factory;
-    std::string decoder_device_path;
-    std::string postproc_device_path;
-    const char* sink_caps { nullptr };
-    int expected_cuda_device_id { -1 };
-    const char* decode_label { nullptr };
+private:
+    static void pad_added(GstElement* demux, GstPad* pad, gpointer data)
+    {
+        if (!g_str_has_prefix(GST_PAD_NAME(pad), "audio_"))
+            return;
+
+        // Select the first audio track. With no audio sink, video-only and
+        // initially muted wallpapers can preroll without an audio server.
+        g_signal_handlers_disconnect_by_data(demux, data);
+        gst_pad_add_probe(pad, GstPadProbeType(GST_PAD_PROBE_TYPE_BUFFER |
+                                               GST_PAD_PROBE_TYPE_BUFFER_LIST),
+                          start_on_audio, data, nullptr);
+    }
+
+    static GstPadProbeReturn start_on_audio(GstPad* pad, GstPadProbeInfo*, gpointer data)
+    {
+        auto& audio = *static_cast<VideoAudio*>(data);
+        {
+            std::lock_guard lock(audio.mutex_);
+            if (audio.gain_ == 0.0)
+                return GST_PAD_PROBE_DROP;
+        }
+
+        // Link before this packet is pushed. The pad replays its sticky
+        // caps and segment so audio joins the current video clock without
+        // seeking. Subsequent volume changes reuse the running branch.
+        audio.attach(pad);
+        return GST_PAD_PROBE_REMOVE;
+    }
+
+    void attach(GstPad* pad)
+    {
+        g_autoptr(GError) error = nullptr;
+        GstElement* branch = gst_parse_bin_from_description_full(
+            "queue name=audio_queue max-size-buffers=0 max-size-bytes=0 max-size-time=1000000000 ! "
+            "decodebin ! audioconvert ! audioresample ! volume name=audio_volume ! "
+            "autoaudiosink name=vivid-video-audio-sink",
+            FALSE, nullptr, GST_PARSE_FLAG_FATAL_ERRORS, &error);
+        if (!branch) {
+            g_warning("VividVideoProducer: optional audio unavailable: %s", error->message);
+            return;
+        }
+
+        g_autoptr(GstElement) demux = gst_pad_get_parent_element(pad);
+        g_autoptr(GstObject) pipeline = gst_object_get_parent(GST_OBJECT(demux));
+        g_autoptr(GstElement) queue = gst_bin_get_by_name(GST_BIN(branch), "audio_queue");
+        gst_bin_add(GST_BIN(pipeline), branch);
+        if (!gst_element_sync_state_with_parent(branch) ||
+            !gst_element_link_pads(demux, GST_PAD_NAME(pad), queue, "sink")) {
+            g_warning("VividVideoProducer: failed to link optional audio");
+            gst_element_set_state(branch, GST_STATE_NULL);
+            gst_bin_remove(GST_BIN(pipeline), branch);
+            return;
+        }
+
+        std::lock_guard lock(mutex_);
+        volume_ = gst_bin_get_by_name(GST_BIN(branch), "audio_volume");
+        g_object_set(volume_, "volume", gain_, nullptr);
+        g_message("VividVideoProducer: linked optional audio stream");
+    }
+
+    std::mutex mutex_;
+    double gain_ { 1.0 };
+    GstElement* volume_ { nullptr };
 };
-
-std::optional<VideoDecoderSelection>
-select_video_decoder(VividGpuDecoderRoute route,
-                     const char*           render_node,
-                     const char*           pci_address,
-                     VideoCodecKind        codec)
-{
-    configure_decoder_ranks(route);
-
-    if (route == VIVID_GPU_DECODER_ROUTE_NVIDIA) {
-        const bool has_cuda_loader = gst_cuda_load_library();
-        std::string cuda_diagnostic;
-        const auto expected_cuda_device =
-            has_cuda_loader
-                ? cuda_device_id_for_pci_address(pci_address, cuda_diagnostic)
-                : std::optional<guint> {};
-
-        /*
-         * NVDEC does not expose a writable render-node/device-path property like
-         * VA. The only reliable same-card proof available here is the CUDA
-         * ordinal mapped from the selected GPU's PCI address; if we cannot
-         * derive it, or if the decoder later reports a different ordinal, the
-         * NVIDIA path must fail instead of decoding on CUDA device 0 by habit.
-         */
-        if (has_cuda_loader && !expected_cuda_device.has_value()) {
-            g_warning("VividVideoProducer: selected NVIDIA device %s (%s) has "
-                      "no matching CUDA device id: %s; CPU fallback is disabled",
-                      render_node && *render_node ? render_node : "(unresolved)",
-                      pci_address && *pci_address ? pci_address : "(unknown-pci)",
-                      cuda_diagnostic.empty() ? "(unknown)" : cuda_diagnostic.c_str());
-            return std::nullopt;
-        }
-
-        if (codec == VideoCodecKind::H264) {
-            const guint nvh264_rank = element_factory_rank("nvh264dec");
-            const guint nvh264sl_rank = element_factory_rank("nvh264sldec");
-
-            if (has_cuda_loader && nvh264_rank > GST_RANK_NONE) {
-                return VideoDecoderSelection {
-                    .transfer_path = VideoFrameTransferPath::CudaNv12,
-                    .decoder_factory = "nvh264dec",
-                    .parser_factory = "h264parse",
-                    .postproc_factory = {},
-                    .sink_caps = kCudaNv12SinkCaps,
-                    .expected_cuda_device_id =
-                        static_cast<int>(expected_cuda_device.value()),
-                    .decode_label = "nvdec-hardware",
-                };
-            }
-            if (has_cuda_loader && nvh264sl_rank > GST_RANK_NONE) {
-                g_message("VividVideoProducer: stateful nvh264dec is unavailable; "
-                          "using stateless nvh264sldec on the selected CUDA device");
-                return VideoDecoderSelection {
-                    .transfer_path = VideoFrameTransferPath::CudaNv12,
-                    .decoder_factory = "nvh264sldec",
-                    .parser_factory = "h264parse",
-                    .postproc_factory = {},
-                    .sink_caps = kCudaNv12SinkCaps,
-                    .expected_cuda_device_id =
-                        static_cast<int>(expected_cuda_device.value()),
-                    .decode_label = "nvdec-hardware",
-                };
-            }
-            g_warning("VividVideoProducer: NVDEC decoder for the selected NVIDIA "
-                      "device is unavailable cuda-loader=%s nvh264dec-rank=%u "
-                      "nvh264sldec-rank=%u pci=%s; CPU fallback is disabled",
-                      bool_to_string(has_cuda_loader),
-                      nvh264_rank,
-                      nvh264sl_rank,
-                      pci_address && *pci_address ? pci_address : "(unknown-pci)");
-            return std::nullopt;
-        }
-
-        if (codec == VideoCodecKind::Mpeg4) {
-            const guint nvmpeg4_rank = element_factory_rank("nvmpeg4videodec");
-            if (has_cuda_loader && nvmpeg4_rank > GST_RANK_NONE) {
-                return VideoDecoderSelection {
-                    .transfer_path = VideoFrameTransferPath::CudaNv12,
-                    .decoder_factory = "nvmpeg4videodec",
-                    .parser_factory = "mpeg4videoparse",
-                    .postproc_factory = {},
-                    .sink_caps = kCudaNv12SinkCaps,
-                    .expected_cuda_device_id =
-                        static_cast<int>(expected_cuda_device.value()),
-                    .decode_label = "nvdec-hardware",
-                };
-            }
-            g_warning("VividVideoProducer: NVDEC MPEG-4 decoder for the selected "
-                      "NVIDIA device is unavailable cuda-loader=%s "
-                      "nvmpeg4videodec-rank=%u pci=%s; CPU fallback is disabled",
-                      bool_to_string(has_cuda_loader),
-                      nvmpeg4_rank,
-                      pci_address && *pci_address ? pci_address : "(unknown-pci)");
-            return std::nullopt;
-        }
-
-        g_warning("VividVideoProducer: unsupported video codec %s for the "
-                  "NVIDIA decoder route",
-                  video_codec_kind_name(codec));
-        return std::nullopt;
-    }
-
-    if (route == VIVID_GPU_DECODER_ROUTE_VA) {
-        std::string postproc_diagnostic;
-        const auto postproc =
-            select_va_element_factory_for_render_node(render_node,
-                                                      "postproc",
-                                                      false,
-                                                      postproc_diagnostic);
-        if (!postproc.has_value()) {
-            g_warning("VividVideoProducer: VA postproc for the selected device "
-                      "is unavailable node=%s postproc-candidates=[%s]",
-                      render_node && *render_node ? render_node : "(unresolved)",
-                      postproc_diagnostic.empty() ? "(none)"
-                                                  : postproc_diagnostic.c_str());
-            return std::nullopt;
-        }
-
-        if (codec == VideoCodecKind::H264) {
-            std::string decoder_diagnostic;
-            const auto decoder =
-                select_va_element_factory_for_render_node(render_node,
-                                                          "h264dec",
-                                                          true,
-                                                          decoder_diagnostic);
-            if (decoder.has_value()) {
-                return VideoDecoderSelection {
-                    .transfer_path = VideoFrameTransferPath::VaMemoryBgra,
-                    .decoder_factory = decoder->factory_name,
-                    .parser_factory = "h264parse",
-                    .postproc_factory = postproc->factory_name,
-                    .decoder_device_path = decoder->device_path,
-                    .postproc_device_path = postproc->device_path,
-                    .sink_caps = kVaBgraSinkCaps,
-                    .decode_label = "va-hardware",
-                };
-            }
-            g_warning("VividVideoProducer: VA decoder for the selected device is "
-                      "unavailable node=%s decoder-candidates=[%s]; CPU fallback "
-                      "is disabled",
-                      render_node && *render_node ? render_node : "(unresolved)",
-                      decoder_diagnostic.empty() ? "(none)"
-                                                 : decoder_diagnostic.c_str());
-            return std::nullopt;
-        }
-
-        if (codec == VideoCodecKind::Mpeg4) {
-            /*
-             * No VA driver offers MPEG-4 Part 2 decoding (the GStreamer va
-             * plugin has no vampeg4dec element at all), so the GPU-only rule
-             * cannot apply to this codec. Software decode is the only way to
-             * play it; vapostproc still uploads and converts on the selected VA
-             * device, so the device-selection guarantee is preserved.
-             */
-            if (!has_element_factory("avdec_mpeg4")) {
-                g_warning("VividVideoProducer: MPEG-4 Part 2 has no VA hardware "
-                          "decoder and the avdec_mpeg4 software decoder is also "
-                          "unavailable node=%s",
-                          render_node && *render_node ? render_node
-                                                      : "(unresolved)");
-                return std::nullopt;
-            }
-            g_message("VividVideoProducer: MPEG-4 Part 2 has no VA hardware "
-                      "decoder on any driver; decoding on the CPU with "
-                      "avdec_mpeg4 and uploading to %s via %s",
-                      postproc->device_path.c_str(),
-                      postproc->factory_name.c_str());
-            return VideoDecoderSelection {
-                .transfer_path = VideoFrameTransferPath::VaMemoryBgra,
-                .decoder_factory = "avdec_mpeg4",
-                .parser_factory = "mpeg4videoparse",
-                .postproc_factory = postproc->factory_name,
-                .decoder_device_path = {},
-                .postproc_device_path = postproc->device_path,
-                .sink_caps = kVaBgraSinkCaps,
-                .decode_label = "cpu-software",
-            };
-        }
-
-        g_warning("VividVideoProducer: unsupported video codec %s for the VA "
-                  "decoder route",
-                  video_codec_kind_name(codec));
-        return std::nullopt;
-    }
-
-    g_warning("VividVideoProducer: selected GPU has no decoder route");
-    return std::nullopt;
-}
-
-struct GstCudaMemoryPrefix
-{
-    GstMemory mem;
-    GstCudaContext* context;
-    GstVideoInfo info;
-};
-
-GstCudaContext*
-cuda_context_from_memory(GstMemory* memory)
-{
-    if (!memory || !gst_is_cuda_memory(memory))
-        return nullptr;
-    return reinterpret_cast<GstCudaMemoryPrefix*>(memory)->context;
-}
-
-GstElement*
-make_required_element(const char* factory_name, const char* element_name)
-{
-    GstElement* element = gst_element_factory_make(factory_name, element_name);
-    if (!element) {
-        g_warning("VividVideoProducer: GStreamer element '%s' is unavailable",
-                  factory_name);
-    }
-    return element;
-}
-
-bool
-link_element_sequence(const std::vector<GstElement*>& elements,
-                      const char*                    description)
-{
-    for (std::size_t i = 0; i + 1 < elements.size(); i++) {
-        if (!gst_element_link(elements[i], elements[i + 1])) {
-            g_warning("VividVideoProducer: failed to link %s at element %zu",
-                      description,
-                      i);
-            return false;
-        }
-    }
-    return true;
-}
-
-struct DemuxPadLinkContext
-{
-    GstElement* video_queue { nullptr };
-    /*
-     * Non-owning: this context is stored as signal data on qtdemux, which is a
-     * child of the pipeline. Holding a strong pipeline reference here creates a
-     * cycle (pipeline -> demux -> signal data -> pipeline), preventing old
-     * GStreamer/NVDEC pipelines from being finalized after video switches.
-     */
-    GstElement* pipeline { nullptr };
-    GstElement** volume_element_slot { nullptr };
-    gchar*      video_path { nullptr };
-    gboolean    audio_linked { FALSE };
-    gboolean    muted { FALSE };
-    gdouble     volume { 1.0 };
-};
-
-void
-demux_pad_link_context_free(gpointer data, GClosure*)
-{
-    auto* context = static_cast<DemuxPadLinkContext*>(data);
-    if (!context)
-        return;
-
-    g_clear_object(&context->video_queue);
-    g_free(context->video_path);
-    g_free(context);
-}
-
-struct DecodebinPadLinkContext
-{
-    GstElement* audio_convert { nullptr };
-    gchar*      video_path { nullptr };
-};
-
-void
-decodebin_pad_link_context_free(gpointer data, GClosure*)
-{
-    auto* context = static_cast<DecodebinPadLinkContext*>(data);
-    if (!context)
-        return;
-
-    g_clear_object(&context->audio_convert);
-    g_free(context->video_path);
-    g_free(context);
-}
-
-bool
-pad_name_has_prefix(GstPad* pad, const char* prefix)
-{
-    if (!pad || !prefix)
-        return false;
-
-    gchar* name = gst_pad_get_name(pad);
-    const bool matches = name && g_str_has_prefix(name, prefix);
-    g_free(name);
-    return matches;
-}
-
-struct VideoCodecProbe
-{
-    VideoCodecKind kind { VideoCodecKind::Unknown };
-    std::string caps_text;
-    bool probed { false };
-};
-
-struct CodecProbeState
-{
-    GMutex   lock;
-    GCond    cond;
-    GstCaps* video_caps { nullptr };
-    gboolean finished { FALSE };
-};
-
-void
-codec_probe_pad_added(GstElement*, GstPad* pad, gpointer user_data)
-{
-    auto* state = static_cast<CodecProbeState*>(user_data);
-    if (!state || !pad || !pad_name_has_prefix(pad, "video_"))
-        return;
-
-    GstCaps* caps = gst_pad_get_current_caps(pad);
-    if (!caps)
-        caps = gst_pad_query_caps(pad, nullptr);
-
-    g_mutex_lock(&state->lock);
-    if (!state->finished && caps) {
-        state->video_caps = caps;
-        caps = nullptr;
-        state->finished = TRUE;
-        g_cond_signal(&state->cond);
-    }
-    g_mutex_unlock(&state->lock);
-
-    if (caps)
-        gst_caps_unref(caps);
-}
-
-void
-codec_probe_no_more_pads(GstElement*, gpointer user_data)
-{
-    auto* state = static_cast<CodecProbeState*>(user_data);
-    if (!state)
-        return;
-
-    g_mutex_lock(&state->lock);
-    if (!state->finished) {
-        state->finished = TRUE;
-        g_cond_signal(&state->cond);
-    }
-    g_mutex_unlock(&state->lock);
-}
-
-/*
- * The real pipeline statically links parser and decoder before qtdemux exposes
- * pads, so the demuxed video caps must be known up front. This short-lived
- * filesrc!qtdemux pipeline only parses the container header; no decoder is
- * plugged and bus errors from the intentionally unlinked pads are irrelevant.
- */
-VideoCodecProbe
-probe_video_codec(const std::string& video_path)
-{
-    VideoCodecProbe result;
-
-    GstElement* pipeline = gst_pipeline_new("vivid-video-codec-probe");
-    GstElement* source = gst_element_factory_make("filesrc", nullptr);
-    GstElement* demux = gst_element_factory_make("qtdemux", nullptr);
-    if (!pipeline || !source || !demux) {
-        g_warning("VividVideoProducer: codec probe elements are unavailable");
-        g_clear_object(&pipeline);
-        g_clear_object(&source);
-        g_clear_object(&demux);
-        return result;
-    }
-
-    g_object_set(source, "location", video_path.c_str(), nullptr);
-    gst_bin_add_many(GST_BIN(pipeline), source, demux, nullptr);
-    if (!gst_element_link(source, demux)) {
-        g_warning("VividVideoProducer: codec probe failed to link filesrc to qtdemux");
-        gst_object_unref(pipeline);
-        return result;
-    }
-
-    CodecProbeState state {};
-    g_mutex_init(&state.lock);
-    g_cond_init(&state.cond);
-
-    g_signal_connect(demux, "pad-added", G_CALLBACK(codec_probe_pad_added), &state);
-    g_signal_connect(demux,
-                     "no-more-pads",
-                     G_CALLBACK(codec_probe_no_more_pads),
-                     &state);
-
-    if (gst_element_set_state(pipeline, GST_STATE_PAUSED) !=
-        GST_STATE_CHANGE_FAILURE) {
-        g_mutex_lock(&state.lock);
-        const gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
-        while (!state.finished) {
-            if (!g_cond_wait_until(&state.cond, &state.lock, deadline))
-                break;
-        }
-        g_mutex_unlock(&state.lock);
-    } else {
-        g_warning("VividVideoProducer: codec probe could not start for %s",
-                  video_path.c_str());
-    }
-
-    /*
-     * NULL joins the demuxer streaming thread, so after this the callbacks can
-     * no longer touch the stack-allocated probe state.
-     */
-    gst_element_set_state(pipeline, GST_STATE_NULL);
-    gst_object_unref(pipeline);
-
-    if (state.video_caps) {
-        result.probed = true;
-        result.kind = video_codec_kind_from_caps(state.video_caps);
-        gchar* caps_text = gst_caps_to_string(state.video_caps);
-        if (caps_text) {
-            result.caps_text = caps_text;
-            g_free(caps_text);
-        }
-        gst_caps_unref(state.video_caps);
-    }
-
-    g_mutex_clear(&state.lock);
-    g_cond_clear(&state.cond);
-    return result;
-}
-
-void audio_decodebin_pad_added(GstElement*, GstPad* pad, gpointer user_data);
-
-bool
-sync_audio_branch_state(const std::vector<GstElement*>& elements)
-{
-    for (GstElement* element : elements) {
-        if (!gst_element_sync_state_with_parent(element)) {
-            g_warning("VividVideoProducer: failed to sync optional audio branch "
-                      "element=%s with parent state",
-                      GST_ELEMENT_NAME(element));
-            return false;
-        }
-    }
-    return true;
-}
-
-bool
-create_optional_audio_branch(DemuxPadLinkContext* context, GstPad* audio_pad)
-{
-    if (!context || !context->pipeline || !audio_pad || context->audio_linked)
-        return false;
-
-    GstElement* audio_queue = make_required_element("queue", "vivid-video-audio-queue");
-    GstElement* audio_decodebin =
-        make_required_element("decodebin", "vivid-video-audio-decodebin");
-    GstElement* audio_convert =
-        make_required_element("audioconvert", "vivid-video-audio-convert");
-    GstElement* audio_resample =
-        make_required_element("audioresample", "vivid-video-audio-resample");
-    GstElement* volume = make_required_element("volume", "audio_volume");
-    GstElement* audio_sink =
-        gst_element_factory_make("autoaudiosink", "vivid-video-audio-sink");
-    if (!audio_sink)
-        audio_sink = make_required_element("fakesink", "vivid-video-audio-sink");
-
-    if (!audio_queue || !audio_decodebin || !audio_convert ||
-        !audio_resample || !volume || !audio_sink) {
-        g_warning("VividVideoProducer: failed to create optional audio branch");
-        g_clear_object(&audio_queue);
-        g_clear_object(&audio_decodebin);
-        g_clear_object(&audio_convert);
-        g_clear_object(&audio_resample);
-        g_clear_object(&volume);
-        g_clear_object(&audio_sink);
-        return false;
-    }
-
-    g_object_set(audio_queue,
-                 "max-size-buffers",
-                 0,
-                 "max-size-bytes",
-                 0,
-                 "max-size-time",
-                 static_cast<guint64>(1000000000),
-                 nullptr);
-    g_object_set(volume,
-                 "mute",
-                 context->muted,
-                 "volume",
-                 context->volume,
-                 nullptr);
-
-    gst_bin_add_many(GST_BIN(context->pipeline),
-                     audio_queue,
-                     audio_decodebin,
-                     audio_convert,
-                     audio_resample,
-                     volume,
-                     audio_sink,
-                     nullptr);
-
-    auto remove_audio_branch = [&]() {
-        gst_element_set_state(audio_queue, GST_STATE_NULL);
-        gst_element_set_state(audio_decodebin, GST_STATE_NULL);
-        gst_element_set_state(audio_convert, GST_STATE_NULL);
-        gst_element_set_state(audio_resample, GST_STATE_NULL);
-        gst_element_set_state(volume, GST_STATE_NULL);
-        gst_element_set_state(audio_sink, GST_STATE_NULL);
-        gst_bin_remove_many(GST_BIN(context->pipeline),
-                            audio_queue,
-                            audio_decodebin,
-                            audio_convert,
-                            audio_resample,
-                            volume,
-                            audio_sink,
-                            nullptr);
-    };
-
-    if (!gst_element_link(audio_queue, audio_decodebin) ||
-        !link_element_sequence({ audio_convert, audio_resample, volume, audio_sink },
-                               "optional audio chain")) {
-        g_warning("VividVideoProducer: failed to link optional audio branch");
-        remove_audio_branch();
-        return false;
-    }
-
-    auto* decodebin_context = g_new0(DecodebinPadLinkContext, 1);
-    decodebin_context->audio_convert = GST_ELEMENT(gst_object_ref(audio_convert));
-    decodebin_context->video_path = g_strdup(context->video_path);
-    g_signal_connect_data(audio_decodebin,
-                          "pad-added",
-                          G_CALLBACK(audio_decodebin_pad_added),
-                          decodebin_context,
-                          decodebin_pad_link_context_free,
-                          GConnectFlags(0));
-
-    /*
-     * Optional audio is created only after qtdemux proves that an audio stream
-     * exists. That keeps video-only MP4 files from carrying an idle sink that
-     * blocks preroll, while still letting audio-capable files join the already
-     * running parent pipeline by synchronizing every new element before the
-     * demux pad starts pushing data into the branch.
-     */
-    if (!sync_audio_branch_state(
-            { audio_queue, audio_decodebin, audio_convert, audio_resample, volume, audio_sink })) {
-        remove_audio_branch();
-        return false;
-    }
-
-    GstPad* sink_pad = gst_element_get_static_pad(audio_queue, "sink");
-    if (!sink_pad) {
-        remove_audio_branch();
-        return false;
-    }
-
-    const GstPadLinkReturn result = gst_pad_link(audio_pad, sink_pad);
-    gst_object_unref(sink_pad);
-    if (result != GST_PAD_LINK_OK) {
-        g_warning("VividVideoProducer: failed to link optional qtdemux audio "
-                  "stream project=%s result=%s",
-                  context->video_path ? context->video_path : "(unknown)",
-                  gst_pad_link_get_name(result));
-        remove_audio_branch();
-        return false;
-    }
-
-    if (context->volume_element_slot) {
-        g_clear_object(context->volume_element_slot);
-        *context->volume_element_slot = GST_ELEMENT(gst_object_ref(volume));
-    }
-    context->audio_linked = TRUE;
-    g_message("VividVideoProducer: linked optional qtdemux audio stream project=%s",
-              context->video_path ? context->video_path : "(unknown)");
-    return true;
-}
-
-void
-demux_pad_added(GstElement*, GstPad* pad, gpointer user_data)
-{
-    auto* context = static_cast<DemuxPadLinkContext*>(user_data);
-    if (!context || !pad)
-        return;
-
-    GstElement* target_queue = nullptr;
-    const char* media_kind = "unknown";
-    if (pad_name_has_prefix(pad, "video_")) {
-        target_queue = context->video_queue;
-        media_kind = "video";
-    } else if (pad_name_has_prefix(pad, "audio_")) {
-        create_optional_audio_branch(context, pad);
-        return;
-    }
-
-    if (!target_queue) {
-        gchar* pad_name = gst_pad_get_name(pad);
-        g_message("VividVideoProducer: ignoring unsupported qtdemux pad=%s project=%s",
-                  pad_name ? pad_name : "(unknown)",
-                  context->video_path ? context->video_path : "(unknown)");
-        g_free(pad_name);
-        return;
-    }
-
-    GstPad* sink_pad = gst_element_get_static_pad(target_queue, "sink");
-    if (!sink_pad)
-        return;
-
-    if (gst_pad_is_linked(sink_pad)) {
-        g_message("VividVideoProducer: ignoring duplicate %s stream project=%s",
-                  media_kind,
-                  context->video_path ? context->video_path : "(unknown)");
-        gst_object_unref(sink_pad);
-        return;
-    }
-
-    const GstPadLinkReturn result = gst_pad_link(pad, sink_pad);
-    if (result == GST_PAD_LINK_OK) {
-        g_message("VividVideoProducer: linked optional qtdemux %s stream project=%s",
-                  media_kind,
-                  context->video_path ? context->video_path : "(unknown)");
-    } else {
-        gchar* pad_name = gst_pad_get_name(pad);
-        g_warning("VividVideoProducer: failed to link qtdemux %s pad=%s "
-                  "project=%s result=%s",
-                  media_kind,
-                  pad_name ? pad_name : "(unknown)",
-                  context->video_path ? context->video_path : "(unknown)",
-                  gst_pad_link_get_name(result));
-        g_free(pad_name);
-    }
-
-    gst_object_unref(sink_pad);
-}
-
-void
-audio_decodebin_pad_added(GstElement*, GstPad* pad, gpointer user_data)
-{
-    auto* context = static_cast<DecodebinPadLinkContext*>(user_data);
-    if (!context || !pad || !context->audio_convert)
-        return;
-
-    GstPad* sink_pad = gst_element_get_static_pad(context->audio_convert, "sink");
-    if (!sink_pad)
-        return;
-
-    if (gst_pad_is_linked(sink_pad)) {
-        gst_object_unref(sink_pad);
-        return;
-    }
-
-    const GstPadLinkReturn result = gst_pad_link(pad, sink_pad);
-    if (result != GST_PAD_LINK_OK) {
-        gchar* caps_text = nullptr;
-        GstCaps* caps = gst_pad_get_current_caps(pad);
-        if (!caps)
-            caps = gst_pad_query_caps(pad, nullptr);
-        if (caps) {
-            caps_text = gst_caps_to_string(caps);
-            gst_caps_unref(caps);
-        }
-        g_warning("VividVideoProducer: failed to link decoded audio pad "
-                  "project=%s caps=%s result=%s",
-                  context->video_path ? context->video_path : "(unknown)",
-                  caps_text ? caps_text : "(unknown)",
-                  gst_pad_link_get_name(result));
-        g_free(caps_text);
-    }
-
-    gst_object_unref(sink_pad);
-}
 
 } // namespace
 
@@ -1938,59 +706,37 @@ struct _VividVideoProducer
     std::string render_device { "auto" };
     VividGpuDevice gpu_device {};
     bool gpu_device_valid { false };
-    VividGpuDecoderRoute decoder_route { VIVID_GPU_DECODER_ROUTE_NONE };
-    VideoFrameTransferPath transfer_path { VideoFrameTransferPath::None };
-    VideoCodecKind video_codec { VideoCodecKind::Unknown };
-    std::string decoder_factory;
-    std::string parser_factory;
-    std::string postproc_factory;
-    std::string decoder_device_path;
-    std::string postproc_device_path;
-    const char* sink_caps { nullptr };
-    const char* decode_label { nullptr };
-    int expected_cuda_device_id { -1 };
+    video::DecodePlan plan;
+    video::FrameFormat format;
 
-    bool configured { false };
     bool playing { true };
     bool looping { true };
-    bool muted { false };
-    double volume { 1.0 };
+    VideoAudio audio;
     VideoFillMode fill_mode { VideoFillMode::Cover };
     int fps { 30 };
 
     GstElement* pipeline { nullptr };
-    GstElement* source { nullptr };
     GstElement* appsink { nullptr };
-    GstElement* volume_element { nullptr };
-    GstBus* bus { nullptr };
+    GAsyncQueue* messages { nullptr };
     bool pipeline_failed { false };
     bool logged_waiting_for_sample { false };
     bool logged_unexpected_caps { false };
-    bool pending_paused_preroll_request { false };
+    bool frame_requested { false };
     guint64 uploaded_samples { 0 };
     guint64 eos_count { 0 };
-    guint64 paused_preroll_request_count { 0 };
-    guint64 last_paused_preroll_log_time_usec { 0 };
-    guint32 paused_preroll_log_suppressed { 0 };
-    guint64 playing_sample_miss_count { 0 };
-    guint64 last_playing_sample_miss_log_time_usec { 0 };
-    guint64 playing_sample_starved_since_usec { 0 };
+    guint64 last_playing_sample_usec { 0 };
     guint64 last_playing_sample_recovery_time_usec { 0 };
 
     VividVideoVulkanBackend vulkan;
     VividVideoVulkanExportRequest export_request {};
-    VividVideoCudaExternalBuffer cuda_rgba_buffer;
-    CUmodule cuda_module {};
-    CUfunction cuda_kernel {};
-    /* Acquire SYNC_FD of the most recent async upload, owned until published. */
-    gint pending_acquire_fd { -1 };
+#ifdef WP_VIDEO_HAS_CUDA
+    video::CudaKernel cuda_kernel { kYuv420ToRgbaScaleCudaPtx, "VividYuv420ToRgbaScale" };
+#endif
 
     guint32 width { 0 };
     guint32 height { 0 };
     double render_scale { 1.0 };
     ProducerFrameRoute frame_route { "VividVideoProducer" };
-    VividRendererReleaseGate release_gate {};
-    bool release_gate_valid { false };
     bool vulkan_ready { false };
     bool logged_first_upload { false };
     VividVideoProducerFrameCallback frame_callback { nullptr };
@@ -1999,24 +745,6 @@ struct _VividVideoProducer
 
 namespace
 {
-
-void
-free_cuda_kernel(VividVideoProducer* self)
-{
-    if (!self || !self->cuda_module)
-        return;
-
-    bool pushed = false;
-    if (self->cuda_rgba_buffer.cuda_context)
-        pushed = gst_cuda_context_push(self->cuda_rgba_buffer.cuda_context);
-    (void)CuModuleUnload(self->cuda_module);
-    if (pushed) {
-        CUcontext popped {};
-        (void)gst_cuda_context_pop(&popped);
-    }
-    self->cuda_module = nullptr;
-    self->cuda_kernel = nullptr;
-}
 
 void
 stop_pipeline(VividVideoProducer* self)
@@ -2034,31 +762,14 @@ stop_pipeline(VividVideoProducer* self)
         (void)gst_element_get_state(self->pipeline, nullptr, nullptr, 2 * GST_SECOND);
     }
 
-    if (self->bus)
-        gst_object_unref(self->bus);
-    if (self->appsink)
-        gst_object_unref(self->appsink);
-    if (self->source)
-        gst_object_unref(self->source);
-    if (self->volume_element)
-        gst_object_unref(self->volume_element);
-    if (self->pipeline)
-        gst_object_unref(self->pipeline);
-
-    self->bus = nullptr;
-    self->appsink = nullptr;
-    self->source = nullptr;
-    self->volume_element = nullptr;
-    self->pipeline = nullptr;
+    gst_clear_object(&self->appsink);
+    self->audio.reset();
+    gst_clear_object(&self->pipeline);
+    g_clear_pointer(&self->messages, g_async_queue_unref);
     self->pipeline_failed = false;
     self->logged_waiting_for_sample = false;
     self->logged_unexpected_caps = false;
-    self->pending_paused_preroll_request = false;
-    self->last_paused_preroll_log_time_usec = 0;
-    self->paused_preroll_log_suppressed = 0;
-    self->playing_sample_miss_count = 0;
-    self->last_playing_sample_miss_log_time_usec = 0;
-    self->playing_sample_starved_since_usec = 0;
+    self->last_playing_sample_usec = 0;
     self->last_playing_sample_recovery_time_usec = 0;
 }
 
@@ -2068,12 +779,9 @@ reset_vulkan(VividVideoProducer* self)
     if (!self)
         return;
 
-    free_cuda_kernel(self);
-    self->cuda_rgba_buffer.reset();
-    if (self->pending_acquire_fd >= 0) {
-        close(self->pending_acquire_fd);
-        self->pending_acquire_fd = -1;
-    }
+#ifdef WP_VIDEO_HAS_CUDA
+    self->cuda_kernel.reset();
+#endif
     self->vulkan.reset();
     self->export_request = {};
     self->vulkan_ready = false;
@@ -2083,34 +791,14 @@ reset_vulkan(VividVideoProducer* self)
     self->logged_first_upload = false;
 }
 
-void
-apply_audio_state(VividVideoProducer* self)
-{
-    if (!self || !self->volume_element)
-        return;
-
-    g_object_set(self->volume_element,
-                 "mute",
-                 self->muted,
-                 "volume",
-                 self->volume,
-                 nullptr);
-}
-
 GstStateChangeReturn
-request_pipeline_playback_state(VividVideoProducer* self)
+apply_playback_state(VividVideoProducer* self)
 {
     if (!self || !self->pipeline)
         return GST_STATE_CHANGE_FAILURE;
 
     return gst_element_set_state(self->pipeline,
                                  self->playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
-}
-
-GstStateChangeReturn
-apply_playback_state(VividVideoProducer* self)
-{
-    return request_pipeline_playback_state(self);
 }
 
 void
@@ -2190,72 +878,8 @@ recover_playing_sample_starvation(VividVideoProducer* self, guint64 now_usec)
               self->uploaded_samples);
 
     self->last_playing_sample_recovery_time_usec = now_usec;
-    self->playing_sample_starved_since_usec = 0;
-    self->playing_sample_miss_count = 0;
-    self->last_playing_sample_miss_log_time_usec = now_usec;
+    self->last_playing_sample_usec = now_usec;
     return seek_ok;
-}
-
-void
-log_paused_preroll_status(VividVideoProducer*   self,
-                          const char*           phase,
-                          GstStateChangeReturn  change_result,
-                          GstState              current,
-                          GstState              pending,
-                          gboolean              got_sample)
-{
-    if (!self)
-        return;
-
-    const guint64 now = g_get_monotonic_time();
-    if (!got_sample &&
-        self->last_paused_preroll_log_time_usec != 0 &&
-        now - self->last_paused_preroll_log_time_usec < G_USEC_PER_SEC) {
-        self->paused_preroll_log_suppressed++;
-        return;
-    }
-
-    g_message("VividVideoProducer: paused preroll %s result=%s current=%s "
-              "pending=%s got-sample=%s appsink-eos=%s requests=%" G_GUINT64_FORMAT
-              " uploaded=%" G_GUINT64_FORMAT " suppressed=%u",
-              phase ? phase : "status",
-              gst_state_change_name(change_result),
-              gst_state_name(current),
-              gst_state_name(pending),
-              bool_to_string(got_sample),
-              self->appsink
-                  ? bool_to_string(gst_app_sink_is_eos(GST_APP_SINK(self->appsink)))
-                  : "missing",
-              self->paused_preroll_request_count,
-              self->uploaded_samples,
-              self->paused_preroll_log_suppressed);
-    self->last_paused_preroll_log_time_usec = now;
-    self->paused_preroll_log_suppressed = 0;
-}
-
-GstSample*
-pull_paused_preroll_sample(VividVideoProducer* self, GstClockTime timeout)
-{
-    if (!self || !self->appsink)
-        return nullptr;
-
-    /*
-     * waywallen's video renderer keeps decoding until it has submitted one
-     * frame after negotiation, then it sleeps while paused. GStreamer gives us
-     * the same liveness point through PAUSED preroll: this blocks only for the
-     * one-shot first-frame bootstrap and never transitions user-paused media to
-     * PLAYING.
-     */
-    GstState current = GST_STATE_VOID_PENDING;
-    GstState pending = GST_STATE_VOID_PENDING;
-    GstStateChangeReturn result = GST_STATE_CHANGE_FAILURE;
-    if (self->pipeline) {
-        result = gst_element_get_state(self->pipeline, &current, &pending, timeout);
-    }
-
-    GstSample* sample = gst_app_sink_try_pull_preroll(GST_APP_SINK(self->appsink), 0);
-    log_paused_preroll_status(self, "pull", result, current, pending, sample != nullptr);
-    return sample;
 }
 
 void
@@ -2278,178 +902,73 @@ appsink_notify_sample(GstAppSink* appsink, gpointer user_data)
     return GST_FLOW_OK;
 }
 
-GstFlowReturn
-appsink_notify_preroll(GstAppSink* appsink, gpointer user_data)
+GstBusSyncReply
+queue_pipeline_message(GstBus*, GstMessage* message, gpointer user_data)
 {
-    (void)appsink;
-    video_emit_frame_event(static_cast<VividVideoProducer*>(user_data));
-    return GST_FLOW_OK;
+    // The sync handler runs before the bus enqueues a message. Transfer
+    // ownership to the relay before waking it: after EOS or a failed preroll
+    // there may be no further sample to wake it again. Seeking and decoder
+    // replacement must stay off GStreamer's streaming threads.
+    auto* self = static_cast<VividVideoProducer*>(user_data);
+    switch (GST_MESSAGE_TYPE(message)) {
+    case GST_MESSAGE_EOS:
+    case GST_MESSAGE_ERROR:
+    case GST_MESSAGE_WARNING:
+        g_async_queue_push(self->messages, message);
+        video_emit_frame_event(self);
+        break;
+    default:
+        gst_message_unref(message);
+        break;
+    }
+    return GST_BUS_DROP;
 }
 
 bool
-ensure_pipeline(VividVideoProducer* self)
+start_pipeline(VividVideoProducer* self)
 {
-    if (!self || self->pipeline)
-        return self && !self->pipeline_failed;
-    if (self->decoder_factory.empty() || self->parser_factory.empty() ||
-        !self->sink_caps || self->transfer_path == VideoFrameTransferPath::None)
+    const auto& decoder = self->plan.current();
+    if (decoder.transfer == video::Transfer::VaBgra &&
+        !self->vulkan.get_image_drm_format_modifier_properties)
+        return false;
+    self->pipeline = video::CreatePipeline(self->video_path.c_str(), self->plan);
+    if (!self->pipeline)
         return false;
 
-    GstCaps* sink_caps = gst_caps_from_string(self->sink_caps);
-    if (!sink_caps) {
-        g_warning("VividVideoProducer: invalid GPU video sink caps '%s'",
-                  self->sink_caps);
-        self->pipeline_failed = true;
-        return false;
-    }
-
-    GstElement* pipeline = gst_pipeline_new("vivid-video-pipeline");
-    GstElement* source = make_required_element("filesrc", "src");
-    GstElement* demux = make_required_element("qtdemux", "demux");
-    GstElement* video_queue = make_required_element("queue", "vivid-video-queue");
-    GstElement* parser =
-        make_required_element(self->parser_factory.c_str(), "vivid-video-parser");
-    GstElement* decoder =
-        make_required_element(self->decoder_factory.c_str(), "vivid-video-decoder");
-    GstElement* postproc = self->transfer_path == VideoFrameTransferPath::VaMemoryBgra
-        ? make_required_element(self->postproc_factory.c_str(), "vivid-video-vapostproc")
-        : nullptr;
-    GstElement* video_caps = make_required_element("capsfilter", "vivid-video-caps");
-    GstElement* appsink = make_required_element("appsink", "video_sink");
-
-    if (!pipeline || !source || !demux || !video_queue || !parser || !decoder ||
-        (self->transfer_path == VideoFrameTransferPath::VaMemoryBgra && !postproc) ||
-        !video_caps || !appsink) {
-        g_warning("VividVideoProducer: failed to create GPU video pipeline elements");
-        g_clear_object(&pipeline);
-        g_clear_object(&source);
-        g_clear_object(&demux);
-        g_clear_object(&video_queue);
-        g_clear_object(&parser);
-        g_clear_object(&decoder);
-        g_clear_object(&postproc);
-        g_clear_object(&video_caps);
-        g_clear_object(&appsink);
-        gst_caps_unref(sink_caps);
-        self->pipeline_failed = true;
-        return false;
-    }
-    if (!decoder_element_matches_expected_cuda_device(decoder,
-                                                      self->expected_cuda_device_id)) {
-        g_clear_object(&pipeline);
-        g_clear_object(&source);
-        g_clear_object(&demux);
-        g_clear_object(&video_queue);
-        g_clear_object(&parser);
-        g_clear_object(&decoder);
-        g_clear_object(&postproc);
-        g_clear_object(&video_caps);
-        g_clear_object(&appsink);
-        gst_caps_unref(sink_caps);
-        self->pipeline_failed = true;
-        return false;
-    }
-
-    g_object_set(source, "location", self->video_path.c_str(), nullptr);
     /*
      * qtdemux feeds audio and video from one streaming thread. pulsesink keeps
-     * its stream corked (and the pipeline clock stopped) until it has buffered
-     * a full ring of audio, while the synced appsink blocks on that clock. A
-     * 3-buffer video queue plus decoder reorder depth fills before qtdemux can
-     * reach that much audio, deadlocking 4K60 H.264 files after one frame. Size
-     * the compressed video queue by time, matching the optional audio queue.
+     * its stream corked (and the clock it provides stopped) until it has
+     * buffered a full ring of audio, while the synced appsink blocks on that
+     * clock. The default 3-buffer video queue can fill before qtdemux reaches
+     * that much audio, freezing the wallpaper after one frame. Bound the queue
+     * by time instead, matching the optional audio queue.
      */
-    g_object_set(video_queue,
-                 "max-size-buffers",
-                 0,
-                 "max-size-bytes",
-                 0,
-                 "max-size-time",
-                 static_cast<guint64>(1000000000),
-                 nullptr);
-    g_object_set(video_caps, "caps", sink_caps, nullptr);
-    g_object_set(appsink,
-                 "caps",
-                 sink_caps,
-                 "sync",
-                 TRUE,
-                 "max-buffers",
-                 1,
-                 "drop",
-                 TRUE,
-                 nullptr);
-    /*
-     * Audio is optional for Wallpaper Engine video projects. The audio branch is
-     * not added here; qtdemux's pad-added callback creates it only when an audio
-     * pad actually exists. This keeps video-only MP4 files from waiting forever
-     * in preroll on an idle audio sink.
-     */
-    gst_caps_unref(sink_caps);
-
-    /*
-     * Pin the pipeline to the system clock instead of letting the optional
-     * pulsesink provide one. A corked or stalled audio stream must not freeze
-     * the wallpaper: the audio sink slaves to this clock, and the synced
-     * appsink keeps advancing even when audio output never starts.
-     */
-    GstClock* system_clock = gst_system_clock_obtain();
-    gst_pipeline_use_clock(GST_PIPELINE(pipeline), system_clock);
-    gst_object_unref(system_clock);
-
-    gst_bin_add_many(GST_BIN(pipeline),
-                     source,
-                     demux,
-                     video_queue,
-                     parser,
-                     decoder,
-                     video_caps,
-                     appsink,
+    g_autoptr(GstElement) video_queue =
+        gst_bin_get_by_name(GST_BIN(self->pipeline), "video_queue");
+    if (video_queue)
+        g_object_set(video_queue,
+                     "max-size-buffers", 0,
+                     "max-size-bytes", 0,
+                     "max-size-time", static_cast<guint64>(GST_SECOND),
                      nullptr);
-    if (postproc)
-        gst_bin_add(GST_BIN(pipeline), postproc);
+    else
+        g_warning("VividVideoProducer: video queue not found; keeping default limits");
 
-    if (!gst_element_link(source, demux)) {
-        g_warning("VividVideoProducer: failed to link video source to qtdemux");
-        gst_object_unref(pipeline);
-        self->pipeline_failed = true;
-        return false;
-    }
+    /*
+     * Pin the pipeline to the system clock so a corked or stalled audio stream
+     * cannot freeze video. The optional audio sink slaves to this clock.
+     */
+    g_autoptr(GstClock) system_clock = gst_system_clock_obtain();
+    gst_pipeline_use_clock(GST_PIPELINE(self->pipeline), system_clock);
 
-    std::vector<GstElement*> video_elements { video_queue, parser, decoder };
-    if (postproc)
-        video_elements.push_back(postproc);
-    video_elements.push_back(video_caps);
-    video_elements.push_back(appsink);
-    if (!link_element_sequence(video_elements, "GPU video chain")) {
-        gst_object_unref(pipeline);
-        self->pipeline_failed = true;
-        return false;
-    }
-
-    auto* demux_context = g_new0(DemuxPadLinkContext, 1);
-    demux_context->video_queue = GST_ELEMENT(gst_object_ref(video_queue));
-    demux_context->pipeline = pipeline;
-    demux_context->volume_element_slot = &self->volume_element;
-    demux_context->video_path = g_strdup(self->video_path.c_str());
-    demux_context->muted = self->muted;
-    demux_context->volume = self->volume;
-    g_signal_connect_data(demux,
-                          "pad-added",
-                          G_CALLBACK(demux_pad_added),
-                          demux_context,
-                          demux_pad_link_context_free,
-                          GConnectFlags(0));
-
-    self->pipeline = pipeline;
-    self->source = gst_bin_get_by_name(GST_BIN(self->pipeline), "src");
-    self->appsink = gst_bin_get_by_name(GST_BIN(self->pipeline), "video_sink");
-    self->bus = gst_element_get_bus(self->pipeline);
-    if (!self->source || !self->appsink || !self->bus) {
-        g_warning("VividVideoProducer: GPU video pipeline is missing source/appsink/bus");
-        stop_pipeline(self);
-        self->pipeline_failed = true;
-        return false;
-    }
+    self->audio.listen(self->pipeline);
+    self->appsink = gst_bin_get_by_name(GST_BIN(self->pipeline), "sink");
+    gst_base_sink_set_last_sample_enabled(GST_BASE_SINK(self->appsink), TRUE);
+    self->messages = g_async_queue_new_full([](gpointer message) {
+        gst_message_unref(static_cast<GstMessage*>(message));
+    });
+    g_autoptr(GstBus) bus = gst_element_get_bus(self->pipeline);
+    gst_bus_set_sync_handler(bus, queue_pipeline_message, self, nullptr);
 
     /*
      * Do not pull here: the relay thread drains the queue to the latest sample
@@ -2458,35 +977,57 @@ ensure_pipeline(VividVideoProducer* self)
      * preroll frame wakes the (otherwise sleeping) relay for the rebind path.
      */
     GstAppSinkCallbacks sink_callbacks {};
-    sink_callbacks.new_preroll = appsink_notify_preroll;
+    sink_callbacks.new_preroll = appsink_notify_sample;
     sink_callbacks.new_sample = appsink_notify_sample;
     gst_app_sink_set_callbacks(GST_APP_SINK(self->appsink),
                                &sink_callbacks,
                                self,
                                nullptr);
 
-    apply_audio_state(self);
-    apply_playback_state(self);
+    if (apply_playback_state(self) == GST_STATE_CHANGE_FAILURE)
+        return false;
 
     g_message("VividVideoProducer: started GStreamer video path project=%s "
-              "codec=%s parser=%s decoder=%s decode=%s transfer-path=%s "
-              "decoder-device-path=%s postproc-device-path=%s device=%s (%s) "
-              "decoder-route=%s cuda-device=%d audio=optional dynamic-demux",
-              self->video_path.c_str(),
-              video_codec_kind_name(self->video_codec),
-              self->parser_factory.c_str(),
-              self->decoder_factory.c_str(),
-              self->decode_label ? self->decode_label : "(unknown)",
-              video_transfer_path_name(self->transfer_path),
-              self->decoder_device_path.empty() ? "(none)" : self->decoder_device_path.c_str(),
-              self->postproc_device_path.empty() ? "(none)" : self->postproc_device_path.c_str(),
-              self->gpu_device_valid ? self->gpu_device.name : "(unresolved)",
-              self->gpu_device_valid && self->gpu_device.render_node[0]
-                  ? self->gpu_device.render_node
-                  : "unknown-node",
-              vivid_gpu_decoder_route_name(self->decoder_route),
-              self->expected_cuda_device_id);
+              "codec=%s parser=%s decoder=%s decode=%s device=%s (%s) cuda-device=%d",
+              self->video_path.c_str(), self->plan.codec.c_str(), self->plan.parser.c_str(),
+              decoder.factory.c_str(), decoder.name(), self->gpu_device.name,
+              self->gpu_device.render_node, decoder.cuda_device);
     return true;
+}
+
+bool
+ensure_pipeline(VividVideoProducer* self)
+{
+    if (self->pipeline)
+        return !self->pipeline_failed;
+
+    do {
+        if (start_pipeline(self))
+            return true;
+        g_warning("VividVideoProducer: cannot start decoder %s", self->plan.current().factory.c_str());
+        stop_pipeline(self);
+    } while (self->plan.advance());
+    self->pipeline_failed = true;
+    return false;
+}
+
+void
+retry_first_frame(VividVideoProducer* self)
+{
+    // Factory caps cannot guarantee that the driver can export the decoded
+    // surface. Try the next route before publishing a frame, retaining the
+    // negotiated DMA-BUF ring and its release gates across decoder changes.
+    if (self->uploaded_samples != 0 || !self->plan.advance())
+        return;
+    stop_pipeline(self);
+#ifdef WP_VIDEO_HAS_CUDA
+    if (self->vulkan.cuda_rgba_buffer) {
+        self->cuda_kernel.reset();
+        self->vulkan.cuda_sync.reset();
+        self->vulkan.cuda_rgba_buffer.reset();
+    }
+#endif
+    (void)ensure_pipeline(self);
 }
 
 bool
@@ -2509,13 +1050,11 @@ ensure_vulkan(VividVideoProducer* self,
         std::abs(self->render_scale - render_scale) < 0.0001)
         return true;
 
-    reset_vulkan(self);
     if (!self->gpu_device_valid) {
         g_warning("VividVideoProducer: cannot create Vulkan route without a resolved GPU device");
         return false;
     }
     if (!self->vulkan.ensure(self->gpu_device,
-                             self->transfer_path,
                              width,
                              height,
                              export_request)) {
@@ -2527,6 +1066,10 @@ ensure_vulkan(VividVideoProducer* self,
     self->height = height;
     self->render_scale = render_scale;
     self->export_request = export_request;
+    // Import and blit support can change with the negotiated output.
+    // The first frame of each pool must be able to try another decoder.
+    self->uploaded_samples = 0;
+    self->logged_first_upload = false;
     self->vulkan_ready = true;
     return true;
 }
@@ -2583,83 +1126,39 @@ build_video_route_set(VividVideoProducer& self, DmabufBufferSetView& route_set)
 }
 
 bool
-ensure_cuda_buffer(VividVideoProducer* self, GstCudaContext* cuda_context)
-{
-    if (!self || !cuda_context || !self->vulkan_ready)
-        return false;
-
-    const guint64 rgba_size =
-        static_cast<guint64>(self->width) * self->height * 4u;
-    if (self->cuda_rgba_buffer && self->cuda_rgba_buffer.size == rgba_size)
-        return true;
-
-    free_cuda_kernel(self);
-    self->cuda_rgba_buffer.reset();
-    auto buffer = self->vulkan.create_cuda_external_transfer_buffer(rgba_size, cuda_context);
-    if (!buffer.has_value())
-        return false;
-
-    self->cuda_rgba_buffer = std::move(buffer.value());
-    /* Best effort: failure keeps the synchronous upload path. */
-    (void)self->vulkan.ensure_cuda_sync_interop(cuda_context);
-    g_message("VividVideoProducer: created CUDA/Vulkan shared RGBA transfer buffer bytes=%llu",
-              static_cast<unsigned long long>(rgba_size));
-    return true;
-}
-
-bool
-ensure_cuda_kernel(VividVideoProducer* self, GstCudaContext* cuda_context)
-{
-    if (!self || !cuda_context)
-        return false;
-    if (self->cuda_kernel)
-        return true;
-
-    bool pushed = gst_cuda_context_push(cuda_context);
-    CUresult result = pushed
-        ? CuModuleLoadData(&self->cuda_module, kNv12ToRgbaScaleCudaPtx)
-        : CUDA_ERROR_UNKNOWN;
-    if (result == CUDA_SUCCESS) {
-        result = CuModuleGetFunction(&self->cuda_kernel,
-                                     self->cuda_module,
-                                     "VividNv12ToRgbaScale");
-    }
-    if (pushed) {
-        CUcontext popped {};
-        (void)gst_cuda_context_pop(&popped);
-    }
-
-    if (result != CUDA_SUCCESS || !self->cuda_kernel) {
-        g_warning("VividVideoProducer: failed to load embedded CUDA NV12 converter result=%s",
-                  cuda_error_name(result));
-        free_cuda_kernel(self);
-        return false;
-    }
-    return true;
-}
-
-bool
-upload_sample(VividVideoProducer* self, GstSample* sample)
+upload_sample(VividVideoProducer* self, GstSample* sample, int& acquire_fd)
 {
     if (!self || !sample || !self->vulkan_ready)
         return false;
 
     GstCaps* caps = gst_sample_get_caps(sample);
     GstBuffer* buffer = gst_sample_get_buffer(sample);
-    GstVideoInfo info;
-    if (!caps || !buffer || !gst_video_info_from_caps(&info, caps))
+    if (!buffer || !self->format.update(caps))
         return false;
+    const auto& info = self->format.info();
+    const auto& decoder = self->plan.current();
 
-    if (self->transfer_path == VideoFrameTransferPath::VaMemoryBgra) {
-        auto imported = self->vulkan.import_va_dmabuf_rgba_image(caps, buffer);
-        if (!imported.has_value())
-            imported = self->vulkan.export_va_memory_rgba_image(caps, buffer);
+    if (decoder.transfer == video::Transfer::System) {
+        if (!self->vulkan.submit_software_frame(self->format, buffer, self->fill_mode, acquire_fd))
+            return false;
+        if (!self->logged_first_upload) {
+            g_message("VividVideoProducer: first software video frame uploaded src=%dx%d "
+                      "dst=%ux%u fill=%s decoder=%s", info.width, info.height, self->width,
+                      self->height, fill_mode_name(self->fill_mode), decoder.factory.c_str());
+            self->logged_first_upload = true;
+        }
+        self->uploaded_samples++;
+        return true;
+    }
 
-        if (!imported.has_value()) {
+    if (decoder.transfer == video::Transfer::VaBgra) {
+        const auto* imported = self->vulkan.submit_va_frame(
+            self->format, buffer, self->fill_mode, acquire_fd);
+        if (!imported) {
             if (!self->logged_unexpected_caps) {
                 gchar* caps_text = gst_caps_to_string(caps);
-                g_warning("VividVideoProducer: VA surface export/import failed caps=%s "
-                          "memories=%u; expected RGBA/BGRA VAMemory or RGBA DMA-BUF",
+                g_warning("VividVideoProducer: VA surface upload failed caps=%s "
+                          "memories=%u; expected RGBA/BGRA VAMemory or DMA-BUF",
                           caps_text ? caps_text : "(none)",
                           gst_buffer_n_memory(buffer));
                 g_free(caps_text);
@@ -2668,24 +1167,21 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
             return false;
         }
 
-        const VideoFitParameters fit =
-            compute_video_fit_parameters(self->fill_mode,
-                                         imported->width,
-                                         imported->height,
-                                         self->width,
-                                         self->height);
-        if (!self->vulkan.submit_imported_image(imported.value(), self->fill_mode)) {
-            g_warning("VividVideoProducer: failed to submit VA frame into DMA-BUF ring");
-            return false;
-        }
-
         self->uploaded_samples++;
         if (!self->logged_first_upload) {
+            const auto width = imported->width;
+            const auto height = imported->height;
+            const VideoFitParameters fit =
+                compute_video_fit_parameters(self->fill_mode,
+                                             width,
+                                             height,
+                                             self->width,
+                                             self->height);
             g_message("VividVideoProducer: first GPU VA video frame uploaded src=%ux%u "
                       "dst=%ux%u fill=%s draw=%ux%u+%d+%d step=%.3fx%.3f filter=%s "
                       "minify-steps=%u decoder=%s samples=%" G_GUINT64_FORMAT,
-                      imported->width,
-                      imported->height,
+                      width,
+                      height,
                       self->width,
                       self->height,
                       fill_mode_name(self->fill_mode),
@@ -2695,9 +1191,9 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
                       fit.dst_y,
                       fit.step_x_fp / 65536.0,
                       fit.step_y_fp / 65536.0,
-                      imported->linear_filter ? "linear" : "nearest",
+                      imported->supports_linear_filter() ? "linear" : "nearest",
                       self->vulkan.last_downsample_steps,
-                      self->decoder_factory.empty() ? "(none)" : self->decoder_factory.c_str(),
+                      decoder.factory.c_str(),
                       self->uploaded_samples);
             self->logged_first_upload = true;
         }
@@ -2710,16 +1206,13 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         return true;
     }
 
-    if (!is_cuda_transfer_path(self->transfer_path))
-        return false;
-
-    if (GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_NV12 ||
-        gst_buffer_n_memory(buffer) == 0 ||
-        !gst_is_cuda_memory(gst_buffer_peek_memory(buffer, 0))) {
+#ifdef WP_VIDEO_HAS_CUDA
+    video::CudaFrame source(info, buffer);
+    if (!source) {
         if (!self->logged_unexpected_caps) {
             gchar* caps_text = gst_caps_to_string(caps);
-            g_warning("VividVideoProducer: unexpected video sample caps=%s memories=%u; "
-                      "expected NV12 CUDAMemory",
+            g_warning("VividVideoProducer: cannot map CUDA sample caps=%s memories=%u; "
+                      "expected NV12 or P010 CUDAMemory",
                       caps_text ? caps_text : "(none)",
                       gst_buffer_n_memory(buffer));
             g_free(caps_text);
@@ -2728,48 +1221,21 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         return false;
     }
 
-    GstVideoFrame frame;
-    if (!gst_video_frame_map(&frame, &info, buffer, kGstMapReadCuda)) {
-        g_warning("VividVideoProducer: failed to map CUDA video frame");
-        return false;
-    }
-
-    GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
-    auto* cuda_memory = reinterpret_cast<GstCudaMemory*>(memory);
-    GstCudaContext* cuda_context = cuda_context_from_memory(memory);
-    if (!cuda_context) {
-        gst_video_frame_unmap(&frame);
-        g_warning("VividVideoProducer: CUDA sample memory has no context");
-        return false;
-    }
-    if (!cuda_context_matches_expected(cuda_context,
-                                       self->expected_cuda_device_id,
-                                       "VividVideoProducer")) {
-        gst_video_frame_unmap(&frame);
+    const auto& transfer = self->vulkan.cuda_rgba_buffer;
+    if (!source.matches(transfer ? transfer->context : nullptr, decoder.cuda_device)) {
+        g_warning("VividVideoProducer: CUDA context does not match renderer");
         self->pipeline_failed = true;
         return false;
     }
-
-    if (!ensure_cuda_buffer(self, cuda_context) ||
-        !ensure_cuda_kernel(self, cuda_context)) {
-        gst_video_frame_unmap(&frame);
+    const VkDeviceSize rgba_size = static_cast<VkDeviceSize>(self->width) * self->height * 4u;
+    if (!self->vulkan.ensure_cuda_buffer(source, rgba_size))
         return false;
-    }
 
-    GstCudaStream* gst_stream = gst_cuda_memory_get_stream(cuda_memory);
-    CUstream stream = gst_stream ? gst_cuda_stream_get_handle(gst_stream) : nullptr;
-
-    CUdeviceptr y_ptr =
-        reinterpret_cast<CUdeviceptr>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0));
-    CUdeviceptr uv_ptr =
-        reinterpret_cast<CUdeviceptr>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 1));
-    CUdeviceptr rgba_ptr = self->cuda_rgba_buffer.cuda_ptr;
+    CUdeviceptr rgba_ptr = transfer->address;
     int src_width = GST_VIDEO_INFO_WIDTH(&info);
     int src_height = GST_VIDEO_INFO_HEIGHT(&info);
     int dst_width = static_cast<int>(self->width);
     int dst_height = static_cast<int>(self->height);
-    int y_pitch = GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0);
-    int uv_pitch = GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 1);
     int rgba_pitch = static_cast<int>(self->width) * 4;
     VideoFitParameters fit =
         compute_video_fit_parameters(self->fill_mode,
@@ -2777,17 +1243,21 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
                                      static_cast<uint32_t>(src_height),
                                      self->width,
                                      self->height);
-    VideoColorParameters color = compute_video_color_parameters(info);
+    auto color = self->format.yuv();
+    // The final PTX byte permutation selects from [R,G,R,G,B,A,B,A].
+    // Pack the negotiated order into one aligned store per pixel.
+    uint32_t channel_order = self->vulkan.drm_fourcc() == DRM_FORMAT_ARGB8888
+        ? 0x5014u : 0x5410u;
     void* params[] {
-        &y_ptr,
-        &uv_ptr,
+        &source.y,
+        &source.uv,
         &rgba_ptr,
         &src_width,
         &src_height,
         &dst_width,
         &dst_height,
-        &y_pitch,
-        &uv_pitch,
+        &source.y_pitch,
+        &source.uv_pitch,
         &rgba_pitch,
         &fit.dst_x,
         &fit.dst_y,
@@ -2810,9 +1280,10 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
         &color.g_u,
         &color.g_v,
         &color.b_u,
+        &source.sample_bytes,
+        &channel_order,
     };
 
-    bool pushed = gst_cuda_context_push(cuda_context);
     /*
      * Async ordering (see VividVideoCudaSyncInterop): before the kernel
      * rewrites the shared transfer buffer, the stream waits for the previous
@@ -2821,47 +1292,24 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
      * CuStreamSynchronize. Any interop failure invalidates the interop and
      * this frame (and all following) take the synchronous path.
      */
-    if (pushed && self->vulkan.cuda_sync_interop_valid())
-        (void)self->vulkan.cuda_stream_wait_copy_done(stream);
-    CUresult cuda_result = pushed
-        ? CuLaunchKernel(self->cuda_kernel,
-                         (self->width + 15u) / 16u,
-                         (self->height + 15u) / 16u,
-                         1,
-                         16,
-                         16,
-                         1,
-                         0,
-                         stream,
-                         params,
-                         nullptr)
-        : CUDA_ERROR_UNKNOWN;
-    bool kernel_signaled = false;
-    if (cuda_result == CUDA_SUCCESS && pushed &&
-        self->vulkan.cuda_sync_interop_valid())
-        kernel_signaled = self->vulkan.cuda_stream_signal_kernel_done(stream);
-    if (cuda_result == CUDA_SUCCESS && !kernel_signaled)
-        cuda_result = stream ? CuStreamSynchronize(stream) : CuCtxSynchronize();
-    if (pushed) {
-        CUcontext popped {};
-        (void)gst_cuda_context_pop(&popped);
-    }
-    gst_video_frame_unmap(&frame);
+    if (self->vulkan.cuda_sync_interop_valid())
+        (void)self->vulkan.cuda_stream_wait_copy_done(source.stream);
+    CUresult cuda_result = self->cuda_kernel.launch(source, self->width, self->height, params);
+    if (cuda_result == CUDA_SUCCESS &&
+        (!self->vulkan.cuda_sync_interop_valid() ||
+         !self->vulkan.cuda_stream_signal_kernel_done(source.stream)))
+        cuda_result = source.synchronize();
 
     if (cuda_result != CUDA_SUCCESS) {
-        g_warning("VividVideoProducer: CUDA NV12->RGBA scale launch failed result=%s",
-                  cuda_error_name(cuda_result));
+        g_warning("VividVideoProducer: CUDA YUV420->RGBA scale launch failed result=%s",
+                  video::CudaErrorName(cuda_result));
         return false;
     }
 
-    int acquire_fd = -1;
-    if (!self->vulkan.submit_rgba_buffer(self->cuda_rgba_buffer, &acquire_fd)) {
+    if (!self->vulkan.submit_rgba_buffer(transfer->buffer, acquire_fd)) {
         g_warning("VividVideoProducer: failed to submit RGBA frame into DMA-BUF ring");
         return false;
     }
-    if (self->pending_acquire_fd >= 0)
-        close(self->pending_acquire_fd);
-    self->pending_acquire_fd = acquire_fd;
 
     self->uploaded_samples++;
     if (!self->logged_first_upload) {
@@ -2881,11 +1329,11 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
                   fit.step_y_fp / 65536.0,
                   fit.taps_x,
                   fit.taps_y,
-                  color.matrix_name,
-                  color.range_name,
-                  color.chroma_site_name,
-                  self->decoder_factory.empty() ? "(none)" : self->decoder_factory.c_str(),
-                  self->expected_cuda_device_id,
+                  video_color_matrix_name(color.matrix),
+                  color.y_offset ? "limited" : "full",
+                  video_chroma_site_name(color),
+                  decoder.factory.c_str(),
+                  decoder.cuda_device,
                   self->uploaded_samples);
         self->logged_first_upload = true;
     }
@@ -2896,40 +1344,15 @@ upload_sample(VividVideoProducer* self, GstSample* sample)
                   bool_to_string(self->playing));
     }
     return true;
-}
-
-bool
-video_wait_release_gate(VividVideoProducer* self, guint32 buffer_index)
-{
-    if (!self || !self->release_gate_valid)
-        return true;
-
-    const VividRendererReleaseGate gate = self->release_gate;
-    if (gate.abi_version != VIVID_RENDERER_RELEASE_GATE_ABI_VERSION ||
-        !gate.wait_release) {
-        return true;
-    }
-
-    if (gate.wait_release(gate.user_data,
-                          buffer_index,
-                          VIDEO_RELEASE_GATE_TIMEOUT_MSEC)) {
-        return true;
-    }
-
-    g_warning("VividVideoProducer: release gate timed out for upload slot=%u "
-              "timeout-ms=%u; dropping decoded frame",
-              buffer_index,
-              VIDEO_RELEASE_GATE_TIMEOUT_MSEC);
+#else
     return false;
+#endif
 }
 
 void
-poll_bus(VividVideoProducer* self)
+process_pipeline_messages(VividVideoProducer* self)
 {
-    if (!self || !self->bus || !self->pipeline)
-        return;
-
-    while (GstMessage* message = gst_bus_pop(self->bus)) {
+    while (auto* message = static_cast<GstMessage*>(g_async_queue_try_pop(self->messages))) {
         switch (GST_MESSAGE_TYPE(message)) {
         case GST_MESSAGE_EOS:
             self->eos_count++;
@@ -2992,8 +1415,6 @@ poll_bus(VividVideoProducer* self)
 VividVideoProducer*
 vivid_video_producer_new(void)
 {
-    if (!gst_is_initialized())
-        gst_init(nullptr, nullptr);
     return new VividVideoProducer();
 }
 
@@ -3030,103 +1451,45 @@ vivid_video_producer_configure(VividVideoProducer* self,
     const bool render_device_changed =
         self->render_device != next_render_device ||
         self->gpu_device_valid != next_gpu_valid ||
-        (self->gpu_device_valid && !gpu_device_equal(self->gpu_device, next_gpu));
+        (self->gpu_device_valid && !vivid_gpu_device_runtime_equal(&self->gpu_device, &next_gpu));
 
     self->video_path = next_path;
     self->render_device = next_render_device;
-    self->muted = !!muted;
-    self->volume = std::clamp(volume, 0.0, 1.0);
     self->fill_mode = parse_fill_mode(fill_mode);
     self->fps = std::clamp(fps, 5, 240);
-    self->configured = true;
 
     if (path_changed || render_device_changed) {
         stop_pipeline(self);
         reset_vulkan(self);
         self->frame_route.reset();
+        self->frame_requested = false;
         self->uploaded_samples = 0;
         self->eos_count = 0;
-        self->transfer_path = VideoFrameTransferPath::None;
-        self->decoder_route = VIVID_GPU_DECODER_ROUTE_NONE;
-        self->video_codec = VideoCodecKind::Unknown;
-        self->decoder_factory.clear();
-        self->parser_factory.clear();
-        self->postproc_factory.clear();
-        self->decoder_device_path.clear();
-        self->postproc_device_path.clear();
-        self->sink_caps = nullptr;
-        self->decode_label = nullptr;
-        self->expected_cuda_device_id = -1;
         self->gpu_device = next_gpu;
         self->gpu_device_valid = next_gpu_valid;
-        if (self->gpu_device_valid) {
-            VideoCodecProbe probe = probe_video_codec(self->video_path);
-            if (!probe.probed) {
-                g_warning("VividVideoProducer: video codec probe found no video "
-                          "stream (timeout, unreadable file, or missing video "
-                          "track) for %s; assuming h264",
-                          self->video_path.c_str());
-                probe.kind = VideoCodecKind::H264;
-            }
-            self->video_codec = probe.kind;
-            g_message("VividVideoProducer: probed video codec=%s project=%s caps=%s",
-                      video_codec_kind_name(probe.kind),
-                      self->video_path.c_str(),
-                      probe.caps_text.empty() ? "(none)" : probe.caps_text.c_str());
-            self->decoder_route =
-                vivid_gpu_decoder_route_for_vendor(self->gpu_device.vendor_id);
-            if (auto selection = select_video_decoder(self->decoder_route,
-                                                       self->gpu_device.render_node,
-                                                       self->gpu_device.pci_address,
-                                                       self->video_codec);
-                selection.has_value()) {
-                self->transfer_path = selection->transfer_path;
-                self->decoder_factory = std::move(selection->decoder_factory);
-                self->parser_factory = std::move(selection->parser_factory);
-                self->postproc_factory = std::move(selection->postproc_factory);
-                self->decoder_device_path = std::move(selection->decoder_device_path);
-                self->postproc_device_path = std::move(selection->postproc_device_path);
-                self->sink_caps = selection->sink_caps;
-                self->decode_label = selection->decode_label;
-                self->expected_cuda_device_id = selection->expected_cuda_device_id;
-            }
-        } else {
+        self->plan = {};
+        if (!next_gpu_valid) {
             g_warning("VividVideoProducer: no resolved Vulkan GPU for render-device='%s'",
                       self->render_device.c_str());
+            return FALSE;
         }
+        const video::Device device {
+            .render_node = next_gpu.render_node,
+            .uuid = next_gpu.uuid,
+            .vendor_id = next_gpu.vendor_id,
+            .export_memory_fd = true,
+            .va_import = true,
+        };
+        self->plan = video::PlanPlayback(self->video_path.c_str(), device);
     }
 
-    g_message("VividVideoProducer: configure path=%s path-changed=%s render-device=%s "
-              "device=%s (%s) decoder-route=%s gpu-changed=%s codec=%s transfer-path=%s "
-              "parser=%s decoder=%s decode=%s "
-              "decoder-device-path=%s postproc-device-path=%s cuda-device=%d muted=%s "
-              "volume=%.3f fill=%s fps=%d",
-              self->video_path.c_str(),
-              bool_to_string(path_changed),
-              self->render_device.c_str(),
-              self->gpu_device_valid ? self->gpu_device.name : "(unresolved)",
-              self->gpu_device_valid && self->gpu_device.render_node[0]
-                  ? self->gpu_device.render_node
-                  : "unknown-node",
-              vivid_gpu_decoder_route_name(self->decoder_route),
-              bool_to_string(render_device_changed),
-              video_codec_kind_name(self->video_codec),
-              video_transfer_path_name(self->transfer_path),
-              !self->parser_factory.empty() ? self->parser_factory.c_str() : "(none)",
-              !self->decoder_factory.empty() ? self->decoder_factory.c_str() : "(none)",
-              self->decode_label ? self->decode_label : "(none)",
-              self->decoder_device_path.empty() ? "(none)" : self->decoder_device_path.c_str(),
-              self->postproc_device_path.empty() ? "(none)" : self->postproc_device_path.c_str(),
-              self->expected_cuda_device_id,
-              bool_to_string(self->muted),
-              self->volume,
-              fill_mode_name(self->fill_mode),
-              self->fps);
-
-    if (self->transfer_path == VideoFrameTransferPath::None || self->decoder_factory.empty())
+    if (!self->plan) {
+        g_warning("VividVideoProducer: no playable video for %s codec=%s device=%s",
+                  self->video_path.c_str(), self->plan.codec.c_str(), self->gpu_device.name);
         return FALSE;
+    }
 
-    apply_audio_state(self);
+    self->audio.set_level(muted, volume);
     apply_playback_state(self);
     return TRUE;
 }
@@ -3139,9 +1502,7 @@ vivid_video_producer_set_audio_state(VividVideoProducer* self,
     if (!self)
         return;
 
-    self->muted = !!muted;
-    self->volume = std::clamp(volume, 0.0, 1.0);
-    apply_audio_state(self);
+    self->audio.set_level(muted, volume);
 }
 
 void
@@ -3152,12 +1513,10 @@ vivid_video_producer_set_playing(VividVideoProducer* self, gboolean playing)
 
     const bool previous_playing = self->playing;
     self->playing = !!playing;
-    if (self->playing)
-        self->pending_paused_preroll_request = false;
-    if (previous_playing != self->playing) {
-        self->playing_sample_miss_count = 0;
-        self->playing_sample_starved_since_usec = 0;
-    }
+    if (!self->pipeline)
+        return;
+    if (self->playing && !previous_playing)
+        self->last_playing_sample_usec = g_get_monotonic_time();
     const GstStateChangeReturn result = apply_playback_state(self);
     if (previous_playing != self->playing || result == GST_STATE_CHANGE_FAILURE)
         log_playback_state_request(self, previous_playing, result);
@@ -3180,33 +1539,9 @@ vivid_video_producer_request_frame(VividVideoProducer* self, const gchar* reason
     if (!self)
         return;
 
-    /*
-     * Video first-frame handoff is driven by next_frame(): PLAYING pipelines
-     * yield normal appsink samples, while PAUSED pipelines can expose a preroll
-     * sample. Do not transiently switch to PLAYING here; that would advance
-     * user-paused wallpapers and could briefly unmute/animate media.
-     */
-    self->paused_preroll_request_count++;
-    if (!self->playing)
-        self->pending_paused_preroll_request = true;
-
-    (void)request_pipeline_playback_state(self);
-}
-
-void
-vivid_video_producer_set_release_gate(VividVideoProducer*          self,
-                                      const VividRendererReleaseGate* gate)
-{
-    g_return_if_fail(self != nullptr);
-
-    if (gate && gate->abi_version == VIVID_RENDERER_RELEASE_GATE_ABI_VERSION &&
-        gate->wait_release) {
-        self->release_gate = *gate;
-        self->release_gate_valid = true;
-    } else {
-        self->release_gate = {};
-        self->release_gate_valid = false;
-    }
+    // Playback may pause between requesting a fresh pool and its first frame.
+    // Keep that request independent of the current playback state.
+    self->frame_requested = true;
 }
 
 void
@@ -3233,9 +1568,7 @@ vivid_video_producer_prepare_buffers_internal(
     g_return_val_if_fail(out_set != nullptr, FALSE);
 
     vivid::producer::init_dmabuf_buffer_set(*out_set);
-    if (!self->configured ||
-        self->transfer_path == VideoFrameTransferPath::None ||
-        self->decoder_factory.empty()) {
+    if (!self->plan) {
         g_warning("VividVideoProducer: cannot prepare buffers before successful configure");
         return FALSE;
     }
@@ -3269,8 +1602,7 @@ vivid_video_producer_prepare_buffers(VividVideoProducer*          self,
                                       VividVideoProducerBufferSet* out_set)
 {
     const VividVideoVulkanExportRequest export_request =
-        video_export_request_from_abi(nullptr,
-                                      self ? self->transfer_path : VideoFrameTransferPath::None);
+        video_export_request_from_abi(nullptr);
     return vivid_video_producer_prepare_buffers_internal(self,
                                                          width,
                                                          height,
@@ -3292,13 +1624,9 @@ vivid_video_producer_query_dmabuf_caps(VividVideoProducer*           self,
         return FALSE;
     }
 
-    const guint32 target_fourcc = video_target_fourcc_for_transfer_path(self->transfer_path);
-    const auto caps = VividVideoVulkanBackend::query_export_caps(
-        self->gpu_device,
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    for (const auto& cap : caps) {
-        if (cap.fourcc != target_fourcc)
-            continue;
+    if (!self->vulkan.probe(self->gpu_device))
+        return FALSE;
+    for (const auto& cap : self->vulkan.transfer.exports) {
         if (out_caps->n_caps >= VIVID_VIDEO_PRODUCER_DMABUF_MAX_CAPS)
             break;
         out_caps->caps[out_caps->n_caps++] = {
@@ -3320,26 +1648,14 @@ vivid_video_producer_prepare_buffers_with_request(
     const VividVideoProducerDmaBufRequest* request,
     VividVideoProducerBufferSet*           out_set)
 {
-    const guint32 target_fourcc = video_target_fourcc_for_transfer_path(self->transfer_path);
-    if (request && request->fourcc != 0 && request->fourcc != target_fourcc) {
-        g_warning("VividVideoProducer: requested fourcc=0x%08x but current video "
-                  "route exports fourcc=0x%08x",
-                  request->fourcc,
-                  target_fourcc);
-        return FALSE;
-    }
+    return vivid_video_producer_prepare_buffers_internal(
+        self, width, height, render_scale, video_export_request_from_abi(request), out_set);
+}
 
-    const VividVideoVulkanExportRequest export_request =
-        video_export_request_from_abi(request, self->transfer_path);
-    if (!vivid_video_producer_prepare_buffers_internal(self,
-                                                       width,
-                                                       height,
-                                                       render_scale,
-                                                       export_request,
-                                                       out_set))
-        return FALSE;
-
-    return TRUE;
+guint32
+vivid_video_producer_upload_slot(const VividVideoProducer* self)
+{
+    return self->vulkan.in_progress_buffer_index();
 }
 
 gboolean
@@ -3354,103 +1670,65 @@ vivid_video_producer_next_frame(VividVideoProducer*      self,
     if (!self->vulkan_ready || !self->appsink || self->pipeline_failed)
         return FALSE;
 
-    poll_bus(self);
-    if (self->pipeline_failed)
+    process_pipeline_messages(self);
+    if (self->pipeline_failed) {
+        retry_first_frame(self);
         return FALSE;
-
-    GstSample* latest_sample = nullptr;
-    while (GstSample* sample =
-               gst_app_sink_try_pull_sample(GST_APP_SINK(self->appsink), 0)) {
-        if (latest_sample)
-            gst_sample_unref(latest_sample);
-        latest_sample = sample;
     }
 
-    if (!latest_sample && !self->playing) {
-        /*
-         * A PAUSED GStreamer pipeline does not have to produce regular appsink
-         * samples, but it should preroll one decoded frame. That preroll frame
-         * is exactly what the DMA-BUF rebind path needs: a real image for the
-         * newly exported ring without resuming user playback.
-         */
-        const GstClockTime preroll_wait = self->pending_paused_preroll_request
-            ? VIDEO_PAUSED_PREROLL_WAIT_NSEC
-            : 0;
-        latest_sample = pull_paused_preroll_sample(self, preroll_wait);
+    GstSample* latest_sample = nullptr;
+    if (self->playing) {
+        while (GstSample* sample =
+                   gst_app_sink_try_pull_sample(GST_APP_SINK(self->appsink), 0)) {
+            if (latest_sample)
+                gst_sample_unref(latest_sample);
+            latest_sample = sample;
+        }
+    } else if (self->frame_requested) {
+        // A normal pull clears the preroll. Try it directly, without waiting
+        // for a state transition under the backend lock. A late first frame
+        // wakes the relay through new_preroll. A resize can reuse the sink's
+        // retained image even after the original preroll has been consumed.
+        latest_sample = gst_app_sink_try_pull_preroll(GST_APP_SINK(self->appsink), 0);
+        if (!latest_sample)
+            latest_sample = gst_base_sink_get_last_sample(GST_BASE_SINK(self->appsink));
         if (latest_sample && self->uploaded_samples == 0) {
             g_message("VividVideoProducer: using paused preroll sample for first "
                       "DMA-BUF frame transfer-path=%s",
-                      video_transfer_path_name(self->transfer_path));
+                      self->plan.current().name());
         }
-        if (latest_sample)
-            self->pending_paused_preroll_request = false;
     }
 
     if (!latest_sample) {
         if (self->uploaded_samples == 0 && !self->logged_waiting_for_sample) {
-            g_message("VividVideoProducer: waiting for first decoded GPU video sample "
+            g_message("VividVideoProducer: waiting for first decoded video sample "
                       "transfer-path=%s",
-                      video_transfer_path_name(self->transfer_path));
+                      self->plan.current().name());
             self->logged_waiting_for_sample = true;
         } else if (self->playing && self->uploaded_samples > 0) {
             const guint64 now = g_get_monotonic_time();
-            self->playing_sample_miss_count++;
-            if (self->playing_sample_starved_since_usec == 0)
-                self->playing_sample_starved_since_usec = now;
-            if (self->last_playing_sample_miss_log_time_usec == 0 ||
-                now - self->last_playing_sample_miss_log_time_usec >= G_USEC_PER_SEC) {
-                GstState current = GST_STATE_VOID_PENDING;
-                GstState pending = GST_STATE_VOID_PENDING;
-                if (self->pipeline)
-                    (void)gst_element_get_state(self->pipeline, &current, &pending, 0);
-                g_message("VividVideoProducer: playing pipeline has no appsink sample "
-                          "misses=%" G_GUINT64_FORMAT " uploaded=%" G_GUINT64_FORMAT
-                          " current=%s pending=%s appsink-eos=%s",
-                          self->playing_sample_miss_count,
-                          self->uploaded_samples,
-                          gst_state_name(current),
-                          gst_state_name(pending),
-                          self->appsink
-                              ? bool_to_string(gst_app_sink_is_eos(GST_APP_SINK(self->appsink)))
-                              : "missing");
-                self->playing_sample_miss_count = 0;
-                self->last_playing_sample_miss_log_time_usec = now;
-            }
-            if (now - self->playing_sample_starved_since_usec >=
-                VIDEO_PLAYING_SAMPLE_STARVATION_RECOVERY_USEC) {
+            if (now - self->last_playing_sample_usec >= VIVID_VIDEO_SAMPLE_TIMEOUT_USEC)
                 recover_playing_sample_starvation(self, now);
-            }
         }
         return FALSE;
     }
 
     self->logged_waiting_for_sample = false;
-    self->playing_sample_miss_count = 0;
-    self->playing_sample_starved_since_usec = 0;
-    const guint32 upload_slot = self->vulkan.in_progress_buffer_index();
-    if (!video_wait_release_gate(self, upload_slot)) {
-        gst_sample_unref(latest_sample);
+    self->last_playing_sample_usec = g_get_monotonic_time();
+    const guint32 upload_slot = vivid_video_producer_upload_slot(self);
+    int acquire_fd = -1;
+    const bool uploaded = upload_sample(self, latest_sample, acquire_fd);
+    gst_sample_unref(latest_sample);
+    if (!uploaded) {
+        retry_first_frame(self);
         return FALSE;
     }
 
-    const bool uploaded = upload_sample(self, latest_sample);
-    gst_sample_unref(latest_sample);
-    if (!uploaded)
-        return FALSE;
-
-    VividVideoVulkanExportImage* frame = self->vulkan.eat_frame();
-    if (!frame)
-        return FALSE;
-
-    self->frame_route.write_ready_frame(frame->index,
-                                        static_cast<gint32>(frame->index),
-                                        *out_frame);
-    /*
-     * Async CUDA uploads publish a real acquire fence; the synchronous paths
-     * leave -1 and the worker substitutes a pre-signaled fence as before.
-     */
-    out_frame->acquire_sync_fd = self->pending_acquire_fd;
-    self->pending_acquire_fd = -1;
+    // The request belongs to the negotiated pool. A replacement decoder
+    // still owes the same paused frame if the first decoder fails.
+    self->frame_requested = false;
+    self->frame_route.write_ready_frame(upload_slot, static_cast<gint32>(upload_slot), *out_frame);
+    out_frame->acquire_sync_fd = acquire_fd;
     return TRUE;
 }
 

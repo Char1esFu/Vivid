@@ -10,6 +10,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GioUnix from 'gi://GioUnix?version=2.0';
 import GLib from 'gi://GLib';
+import GLibUnix from 'gi://GLibUnix?version=2.0';
 import Gtk from 'gi://Gtk?version=4.0';
 import cairo from 'cairo';
 import system from 'system';
@@ -27,15 +28,12 @@ import {
     VIVID_DISPLAY_EVT_SET_CONFIG,
     VIVID_DISPLAY_EVT_UNBIND,
     VIVID_DISPLAY_EVT_WELCOME,
-    VIVID_DISPLAY_FRAME_READY_BODY_BYTES,
     VIVID_DISPLAY_FRAME_READY_FD_COUNT,
-    VIVID_DISPLAY_POINTER_AXIS_BODY_BYTES,
-    VIVID_DISPLAY_POINTER_BUTTON_BODY_BYTES,
-    VIVID_DISPLAY_POINTER_MOTION_BODY_BYTES,
     VIVID_DISPLAY_PROTOCOL_NAME,
     VIVID_DISPLAY_PROTOCOL_VERSION,
     VIVID_DISPLAY_REQ_AUDIO_SAMPLES_BIN,
     VIVID_DISPLAY_REQ_BIND_FAILED,
+    VIVID_DISPLAY_REQ_BYE,
     VIVID_DISPLAY_REQ_CONSUMER_CAPS,
     VIVID_DISPLAY_REQ_HELLO,
     VIVID_DISPLAY_REQ_MEDIA_STATE,
@@ -44,8 +42,8 @@ import {
     VIVID_DISPLAY_REQ_POINTER_MOTION,
     VIVID_DISPLAY_REQ_REGISTER_OUTPUT,
     VIVID_DISPLAY_REQ_UNBIND_DONE,
+    VIVID_DISPLAY_REQ_UPDATE_OUTPUT,
     VIVID_DISPLAY_REQ_WINDOW_STATE,
-    VIVID_DISPLAY_UNBIND_BODY_BYTES,
 } from './protocol-constants.js';
 import {
     decodeFrameReady,
@@ -62,18 +60,14 @@ import {
 } from './protocol-meta.js';
 import { J } from './protocol-json-fields.js';
 
+const SIGTERM = 15;
 const APPLICATION_ID = 'dev.rikka.VividWallpaper.Helper';
 const TITLE_PREFIX = `@${APPLICATION_ID}!`;
 const PROTOCOL_NAME = VIVID_DISPLAY_PROTOCOL_NAME;
 const PROTOCOL_VERSION = VIVID_DISPLAY_PROTOCOL_VERSION;
 const MAX_BODY_BYTES = VIVID_DISPLAY_CODEC_MAX_BODY_BYTES;
 const FRAME_HEADER_BYTES = 4;
-const POINTER_MOTION_BODY_BYTES = VIVID_DISPLAY_POINTER_MOTION_BODY_BYTES;
-const POINTER_BUTTON_BODY_BYTES = VIVID_DISPLAY_POINTER_BUTTON_BODY_BYTES;
-const POINTER_AXIS_BODY_BYTES = VIVID_DISPLAY_POINTER_AXIS_BODY_BYTES;
-const FRAME_READY_BODY_BYTES = VIVID_DISPLAY_FRAME_READY_BODY_BYTES;
 const FRAME_READY_FD_COUNT = VIVID_DISPLAY_FRAME_READY_FD_COUNT;
-const UNBIND_BODY_BYTES = VIVID_DISPLAY_UNBIND_BODY_BYTES;
 
 const REQ_HELLO = VIVID_DISPLAY_REQ_HELLO;
 const REQ_REGISTER_OUTPUT = VIVID_DISPLAY_REQ_REGISTER_OUTPUT;
@@ -239,30 +233,6 @@ function callDisplayConsumerFunction(name, ...args) {
     }
 }
 
-function takeFrameFd(fdList, index, _label) {
-    try {
-        if (!fdList || typeof fdList.get_length !== 'function' ||
-            fdList.get_length() <= index)
-            return -1;
-        const fd = fdList.get(index);
-        return Number.isFinite(fd) ? fd : -1;
-    } catch (_error) {
-        return -1;
-    }
-}
-
-function closeFrameFdList(fdList) {
-    const length = fdList?.get_length?.() ?? 0;
-    for (let index = 0; index < length; index++)
-        closeDisplayConsumerFd(takeFrameFd(fdList, index));
-}
-
-function closeDisplayConsumerFd(fd) {
-    if (!Number.isFinite(fd) || fd < 0)
-        return;
-    callDisplayConsumerFunction('dmabuf_texture_close_fd', fd);
-}
-
 function stringFromDisplayConsumer(value) {
     return typeof value === 'string' ? value.trim() : '';
 }
@@ -389,42 +359,9 @@ const bytesFromGBytes = bytes => {
     return data instanceof Uint8Array ? data : new Uint8Array(data);
 };
 
-const readUint16LE = (bytes, offset) =>
-    (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8);
-
-const readUint32LE = (bytes, offset) =>
-    (bytes[offset] ?? 0) |
-    ((bytes[offset + 1] ?? 0) << 8) |
-    ((bytes[offset + 2] ?? 0) << 16) |
-    ((bytes[offset + 3] ?? 0) << 24);
-
-const readUint64LE = (bytes, offset) => {
-    const low = readUint32LE(bytes, offset) >>> 0;
-    const high = readUint32LE(bytes, offset + 4) >>> 0;
-    return high * 0x100000000 + low;
-};
-
 const writeUint16LE = (bytes, offset, value) => {
     bytes[offset] = value & 0xff;
     bytes[offset + 1] = (value >> 8) & 0xff;
-};
-
-const writeUint32LE = (bytes, offset, value) => {
-    bytes[offset] = value & 0xff;
-    bytes[offset + 1] = (value >> 8) & 0xff;
-    bytes[offset + 2] = (value >> 16) & 0xff;
-    bytes[offset + 3] = (value >> 24) & 0xff;
-};
-
-const writeFloat32LE = (bytes, offset, value) => {
-    const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 4);
-    view.setFloat32(0, Number(value) || 0, true);
-};
-
-const writeUint64LE = (bytes, offset, value) => {
-    const normalized = Math.max(0, Math.floor(Number(value) || 0));
-    writeUint32LE(bytes, offset, normalized >>> 0);
-    writeUint32LE(bytes, offset + 4, Math.floor(normalized / 0x100000000) >>> 0);
 };
 
 const encodeFrame = (opcode, body = new Uint8Array(0)) => {
@@ -592,46 +529,21 @@ const isPlaceholderDisplayName = (name, monitorIndex) => {
     return /^Monitor \d+$/.test(text);
 };
 
-const sameMonitorGeometry = (left, right) =>
-    left.x === right.x &&
-    left.y === right.y &&
-    left.logicalWidth === right.logicalWidth &&
-    left.logicalHeight === right.logicalHeight;
-
-const findGdkDisplayNameForMonitorInfo = (display, target) => {
-    const monitors = display?.get_monitors?.();
-    const nItems = monitors?.get_n_items?.() ?? 0;
-    for (let i = 0; i < nItems; i++) {
+// Shell and GDK can report different monitor orders. During a layout
+// change the connector stays stable even while their geometries disagree.
+const findGdkMonitor = (display, target) => {
+    const monitors = display?.get_monitors();
+    const count = monitors?.get_n_items() ?? 0;
+    let atOrigin = null;
+    for (let i = 0; i < count; i++) {
         const monitor = monitors.get_item(i);
-        if (!monitor)
-            continue;
-        const info = monitorInfoFromGdkMonitor(monitor, i);
-        if (sameMonitorGeometry(info, target) && info.displayName)
-            return info.displayName;
+        if (target.displayKey && monitorConnector(monitor) === target.displayKey)
+            return monitor;
+        const {x, y} = monitor.get_geometry();
+        if (x === target.x && y === target.y)
+            atOrigin = monitor;
     }
-
-    const monitor = target.monitorIndex >= 0 && target.monitorIndex < nItems
-        ? monitors.get_item(target.monitorIndex)
-        : null;
-    return monitor ? monitorDisplayName(monitor) : '';
-};
-
-const findGdkConnectorForMonitorInfo = (display, target) => {
-    const monitors = display?.get_monitors?.();
-    const nItems = monitors?.get_n_items?.() ?? 0;
-    for (let i = 0; i < nItems; i++) {
-        const monitor = monitors.get_item(i);
-        if (!monitor)
-            continue;
-        const info = monitorInfoFromGdkMonitor(monitor, i);
-        if (sameMonitorGeometry(info, target) && info.displayKey)
-            return info.displayKey;
-    }
-
-    const monitor = target.monitorIndex >= 0 && target.monitorIndex < nItems
-        ? monitors.get_item(target.monitorIndex)
-        : null;
-    return monitor ? monitorConnector(monitor) : '';
+    return atOrigin ?? (target.monitorIndex < count ? monitors.get_item(target.monitorIndex) : null);
 };
 
 const monitorInfoFromPayload = (payload, fallbackIndex, display = null) => {
@@ -654,11 +566,13 @@ const monitorInfoFromPayload = (payload, fallbackIndex, display = null) => {
         displayKey: String(payload?.displayKey ?? '').trim(),
         displayName: String(payload?.displayName ?? `Monitor ${monitorIndex + 1}`).trim(),
     };
-    if (!info.displayKey)
-        info.displayKey = findGdkConnectorForMonitorInfo(display, info);
-    if (isPlaceholderDisplayName(info.displayName, monitorIndex)) {
-        const gdkName = findGdkDisplayNameForMonitorInfo(display, info);
-        info.displayName = gdkName || `Monitor ${monitorIndex + 1}`;
+    const needName = isPlaceholderDisplayName(info.displayName, monitorIndex);
+    if (!info.displayKey || needName) {
+        const monitor = findGdkMonitor(display, info);
+        if (!info.displayKey)
+            info.displayKey = monitorConnector(monitor);
+        if (needName)
+            info.displayName = monitorDisplayName(monitor) || `Monitor ${monitorIndex + 1}`;
     }
     return info;
 };
@@ -710,22 +624,15 @@ const MEDIA_PALETTE_RANK_TARGET_LUMINANCE = 0.52;
 
 const WEB_AUDIO_UPDATE_INTERVAL_NS = 33_000_000;
 const WEB_AUDIO_UPDATE_INTERVAL_MS = Math.max(1, Math.round(WEB_AUDIO_UPDATE_INTERVAL_NS / 1_000_000));
-const WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL = 64;
-const WEB_AUDIO_FRAME_LENGTH = WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL * 2;
 const WEB_AUDIO_CAPTURE_POLL_INTERVAL_MS = 5;
 const WEB_AUDIO_CAPTURE_LATENCY_US = Math.max(1, Math.round(WEB_AUDIO_UPDATE_INTERVAL_NS / 1000));
 const WEB_AUDIO_CAPTURE_BUFFER_US = WEB_AUDIO_CAPTURE_LATENCY_US * 2;
+// Allow two capture buffers of jitter before retiring the last spectrum.
+const WEB_AUDIO_CAPTURE_TIMEOUT_US = WEB_AUDIO_CAPTURE_BUFFER_US * 2;
 const WEB_AUDIO_CAPTURE_QUEUE_BUFFERS = Math.ceil(
     WEB_AUDIO_CAPTURE_BUFFER_US / WEB_AUDIO_CAPTURE_LATENCY_US
 );
 const WEB_AUDIO_RESTART_DELAY_MS = 1000;
-const WEB_AUDIO_REFERENCE_SAMPLE_RATE = 44100;
-const WEB_AUDIO_WINDOW_PARAMETER = 30.0;
-const WEB_AUDIO_STEP_PARAMETER = 10.0;
-const WEB_AUDIO_INPUT_BIAS = 127.0;
-const WEB_AUDIO_BAND_EXPONENT = 0.25;
-const WEB_AUDIO_WEIGHT_CENTER = 0.5009999871;
-const WEB_AUDIO_OUTPUT_GAIN = 1.0;
 const AUDIO_SAMPLE_MAX_VALUES = VIVID_DISPLAY_AUDIO_SAMPLES_BIN_MAX_COUNT;
 
 const cloneArray = values => {
@@ -735,7 +642,6 @@ const cloneArray = values => {
 };
 const clampColorChannel = value => Math.max(0, Math.min(1, Number(value) || 0));
 const clampByte = value => Math.max(0, Math.min(255, Number(value) || 0));
-const clipNumber = (value, min, max) => Math.max(min, Math.min(max, value));
 const cloneMediaColor = color => color.map(channel => clampColorChannel(channel));
 const normalizeByteColor = color => color.map(channel => clampColorChannel(channel / 255));
 const formatMediaColorForLog = color => (Array.isArray(color) ? color : [])
@@ -1141,7 +1047,7 @@ class SceneMediaMonitor {
 
         this._monitor = new Mpris.MprisMonitor({
             warn: message => log(`media monitor: ${message}`),
-            onChanged: ({active, snapshots}) => {
+            onChanged: ({active}) => {
                 this._scheduleRecompute(active);
             },
         });
@@ -1449,7 +1355,7 @@ class SceneMediaMonitor {
     }
 }
 
-const buildSilentWebAudioFrame = () => new Array(WEB_AUDIO_FRAME_LENGTH).fill(0);
+const buildSilentWebAudioFrame = () => new Array(AUDIO_SAMPLE_MAX_VALUES).fill(0);
 
 /**
  * Read the PulseAudio default sink mix rate instead of asking GStreamer to choose a
@@ -1491,272 +1397,6 @@ const detectPulseDefaultSinkSampleRate = () => {
     return sampleRate;
 };
 
-/**
- * Execute an unscaled forward or scaled inverse radix-2 FFT in place. Wallpaper
- * Engine uses a sample-rate-derived transform length that is generally not a
- * power of two, so Bluestein wraps this primitive without changing that length.
- */
-const transformRadix2InPlace = (real, imag, inverse) => {
-    const size = Math.min(real.length, imag.length);
-    for (let index = 1, reversed = 0; index < size; index++) {
-        let bit = size >> 1;
-        while (reversed & bit) {
-            reversed ^= bit;
-            bit >>= 1;
-        }
-        reversed ^= bit;
-        if (index < reversed) {
-            const realValue = real[index];
-            real[index] = real[reversed];
-            real[reversed] = realValue;
-            const imagValue = imag[index];
-            imag[index] = imag[reversed];
-            imag[reversed] = imagValue;
-        }
-    }
-
-    for (let blockSize = 2; blockSize <= size; blockSize <<= 1) {
-        const halfSize = blockSize >> 1;
-        const angle = (inverse ? 2 : -2) * Math.PI / blockSize;
-        const phaseRealStep = Math.cos(angle);
-        const phaseImagStep = Math.sin(angle);
-        for (let offset = 0; offset < size; offset += blockSize) {
-            let phaseReal = 1;
-            let phaseImag = 0;
-            for (let index = 0; index < halfSize; index++) {
-                const evenIndex = offset + index;
-                const oddIndex = evenIndex + halfSize;
-                const oddReal = real[oddIndex] * phaseReal - imag[oddIndex] * phaseImag;
-                const oddImag = real[oddIndex] * phaseImag + imag[oddIndex] * phaseReal;
-                real[oddIndex] = real[evenIndex] - oddReal;
-                imag[oddIndex] = imag[evenIndex] - oddImag;
-                real[evenIndex] += oddReal;
-                imag[evenIndex] += oddImag;
-                const nextPhaseReal = phaseReal * phaseRealStep - phaseImag * phaseImagStep;
-                const nextPhaseImag = phaseReal * phaseImagStep + phaseImag * phaseRealStep;
-                phaseReal = nextPhaseReal;
-                phaseImag = nextPhaseImag;
-            }
-        }
-    }
-
-    if (inverse) {
-        for (let index = 0; index < size; index++) {
-            real[index] /= size;
-            imag[index] /= size;
-        }
-    }
-};
-
-/**
- * Precompute the convolution kernel for the exact complex DFT length. The plan
- * is immutable and shared by both channels; only per-channel workspaces mutate
- * while processing captured PCM.
- */
-const createBluesteinPlan = transformSize => {
-    let convolutionSize = 1;
-    while (convolutionSize < transformSize * 2 - 1)
-        convolutionSize <<= 1;
-
-    const chirpReal = new Float64Array(transformSize);
-    const chirpImag = new Float64Array(transformSize);
-    const kernelReal = new Float64Array(convolutionSize);
-    const kernelImag = new Float64Array(convolutionSize);
-    for (let index = 0; index < transformSize; index++) {
-        const angle = Math.PI * ((index * index) % (transformSize * 2)) / transformSize;
-        const cosine = Math.cos(angle);
-        const sine = Math.sin(angle);
-        chirpReal[index] = cosine;
-        chirpImag[index] = -sine;
-        kernelReal[index] = cosine;
-        kernelImag[index] = sine;
-        if (index > 0) {
-            kernelReal[convolutionSize - index] = cosine;
-            kernelImag[convolutionSize - index] = sine;
-        }
-    }
-    transformRadix2InPlace(kernelReal, kernelImag, false);
-    return {convolutionSize, chirpReal, chirpImag, kernelReal, kernelImag};
-};
-
-const createSpectrumConfiguration = sampleRate => {
-    if (!Number.isInteger(sampleRate) || sampleRate <= 0)
-        throw new Error(`invalid audio sample rate ${sampleRate}`);
-
-    const fftSize = Math.trunc(
-        Math.max(sampleRate / WEB_AUDIO_REFERENCE_SAMPLE_RATE, 1.0) *
-        WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL *
-        WEB_AUDIO_WINDOW_PARAMETER
-    );
-    const analysisBinCount = Math.trunc(
-        WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL * WEB_AUDIO_STEP_PARAMETER
-    );
-    const pcmSampleCount = Math.trunc(
-        fftSize - (WEB_AUDIO_STEP_PARAMETER / WEB_AUDIO_WINDOW_PARAMETER) * fftSize
-    );
-
-    return {
-        sampleRate,
-        fftSize,
-        pcmSampleCount,
-        analysisBinCount,
-        plan: createBluesteinPlan(fftSize),
-    };
-};
-
-const createSpectrumProcessorState = configuration => ({
-    real: new Float64Array(configuration.plan.convolutionSize),
-    imag: new Float64Array(configuration.plan.convolutionSize),
-    values: new Float32Array(WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL),
-});
-
-/**
- * Packet boundaries from PulseAudio and GStreamer are transport details. This
- * ring preserves the continuous PCM timeline and lets the independent 33 ms
- * analysis clock take the newest populated Wallpaper Engine window regardless
- * of how the server split or combined capture buffers.
- */
-class StereoPcmRing {
-    constructor(capacityFrames) {
-        this._capacity = Math.max(1, Math.trunc(capacityFrames));
-        this._left = new Float32Array(this._capacity);
-        this._right = new Float32Array(this._capacity);
-        this.reset();
-    }
-
-    get totalFrames() {
-        return this._totalFrames;
-    }
-
-    reset() {
-        this._left.fill(0);
-        this._right.fill(0);
-        this._writeIndex = 0;
-        this._availableFrames = 0;
-        this._totalFrames = 0;
-    }
-
-    appendInterleaved(interleaved, frameCount) {
-        if (!(interleaved instanceof Float32Array) || frameCount <= 0)
-            return 0;
-
-        const availableInputFrames = Math.min(
-            Math.trunc(frameCount),
-            Math.floor(interleaved.length / 2)
-        );
-        for (let frame = 0; frame < availableInputFrames; frame++) {
-            const sourceIndex = frame * 2;
-            const left = Number(interleaved[sourceIndex] ?? 0);
-            this._left[this._writeIndex] = left;
-            this._right[this._writeIndex] = Number(interleaved[sourceIndex + 1] ?? left);
-            this._writeIndex = (this._writeIndex + 1) % this._capacity;
-        }
-
-        this._availableFrames = Math.min(
-            this._capacity,
-            this._availableFrames + availableInputFrames
-        );
-        this._totalFrames += availableInputFrames;
-        return availableInputFrames;
-    }
-
-    copyLatest(leftTarget, rightTarget) {
-        if (!(leftTarget instanceof Float32Array) || !(rightTarget instanceof Float32Array) ||
-            leftTarget.length !== rightTarget.length)
-            throw new Error('invalid PCM snapshot buffers');
-
-        leftTarget.fill(0);
-        rightTarget.fill(0);
-        const copyCount = Math.min(leftTarget.length, this._availableFrames);
-        const targetOffset = leftTarget.length - copyCount;
-        const sourceStart = (
-            this._writeIndex - copyCount + this._capacity
-        ) % this._capacity;
-        for (let frame = 0; frame < copyCount; frame++) {
-            const sourceIndex = (sourceStart + frame) % this._capacity;
-            leftTarget[targetOffset + frame] = this._left[sourceIndex];
-            rightTarget[targetOffset + frame] = this._right[sourceIndex];
-        }
-        return copyCount;
-    }
-}
-
-const processSpectrumFrame = (pcm, state, configuration) => {
-    if (!(pcm instanceof Float32Array) || !(state?.values instanceof Float32Array))
-        return new Float32Array(WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL);
-
-    const real = state.real;
-    const imag = state.imag;
-    const plan = configuration.plan;
-    real.fill(0);
-    imag.fill(0);
-
-    /*
-     * Wallpaper Engine derives both counts from the endpoint rate. It fills the
-     * populated prefix from PCM and leaves the remaining complex slots at the
-     * encoding of a zero sample. This biased reciprocal representation is not a
-     * conventional real-input FFT and materially affects the result.
-     */
-    for (let index = 0; index < configuration.fftSize; index++) {
-        const sample = index < configuration.pcmSampleCount ? Number(pcm[index] ?? 0) : 0;
-        const inputReal = WEB_AUDIO_INPUT_BIAS * (sample + 1);
-        const inputImag = 1 / inputReal;
-        const chirpReal = plan.chirpReal[index];
-        const chirpImag = plan.chirpImag[index];
-        real[index] = inputReal * chirpReal - inputImag * chirpImag;
-        imag[index] = inputReal * chirpImag + inputImag * chirpReal;
-    }
-
-    transformRadix2InPlace(real, imag, false);
-    for (let index = 0; index < plan.convolutionSize; index++) {
-        const valueReal = real[index];
-        const valueImag = imag[index];
-        const kernelReal = plan.kernelReal[index];
-        const kernelImag = plan.kernelImag[index];
-        real[index] = valueReal * kernelReal - valueImag * kernelImag;
-        imag[index] = valueReal * kernelImag + valueImag * kernelReal;
-    }
-    transformRadix2InPlace(real, imag, true);
-
-    for (let index = 0; index < configuration.fftSize; index++) {
-        const valueReal = real[index];
-        const valueImag = imag[index];
-        const chirpReal = plan.chirpReal[index];
-        const chirpImag = plan.chirpImag[index];
-        real[index] = valueReal * chirpReal - valueImag * chirpImag;
-        imag[index] = valueReal * chirpImag + valueImag * chirpReal;
-    }
-
-    const values = state.values;
-    values.fill(0);
-    let previousBand = 0;
-    for (let bin = 1; bin < configuration.analysisBinCount; bin++) {
-        const realValue = real[bin];
-        const imagValue = imag[bin];
-        let magnitudeSquared = realValue * realValue + imagValue * imagValue;
-        if (!Number.isFinite(magnitudeSquared))
-            magnitudeSquared = 0;
-
-        const position = (bin - 1) / (configuration.analysisBinCount - 1);
-        const rawBand = Math.trunc(
-            Math.pow(position, WEB_AUDIO_BAND_EXPONENT) * WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL
-        ) % WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL;
-        const band = Math.min(rawBand, previousBand + 1);
-        previousBand = band;
-
-        const weight = WEB_AUDIO_WEIGHT_CENTER -
-            Math.cos(Math.PI * position) * (1 - WEB_AUDIO_WEIGHT_CENTER);
-        const magnitude = Math.sqrt(magnitudeSquared * weight);
-        values[band] = Math.max(values[band], magnitude);
-    }
-
-    const outputScale = WEB_AUDIO_OUTPUT_GAIN * 0.001 * configuration.analysisBinCount /
-        (configuration.fftSize * 0.5);
-    for (let band = 0; band < values.length; band++)
-        values[band] *= outputScale;
-    return values;
-};
-
 const hasGstElementFactory = factoryName => {
     try {
         return Boolean(Gst?.ElementFactory.find(factoryName));
@@ -1774,19 +1414,13 @@ class WebAudioVisualizerCapture {
         this._busSignalIds = [];
         this._capturePollSourceId = 0;
         this._analysisSourceId = 0;
-        this._processingSourceId = 0;
         this._restartSourceId = 0;
         this._shouldRun = false;
         this._isAvailable = true;
         this._lastFrame = buildSilentWebAudioFrame();
-        this._workingFrame = buildSilentWebAudioFrame();
-        this._configuration = null;
-        this._pcmRing = null;
-        this._leftSampleBuffer = new Float32Array(0);
-        this._rightSampleBuffer = new Float32Array(0);
-        this._leftProcessorState = null;
-        this._rightProcessorState = null;
-        this._lastAnalyzedTotalFrames = 0;
+        this._lastSpectrumAtUs = null;
+        this._spectrum = null;
+        this._sampleRate = 0;
     }
 
     get currentFrame() {
@@ -1809,37 +1443,13 @@ class WebAudioVisualizerCapture {
 
         if (emitSilence)
             this._emitFrame(buildSilentWebAudioFrame());
+        else
+            this._lastFrame = buildSilentWebAudioFrame();
     }
 
     destroy() {
         this.stop({emitSilence: false});
         this._onFrame = null;
-    }
-
-    _resetSpectrumState() {
-        this._pcmRing?.reset();
-        this._leftSampleBuffer.fill(0);
-        this._rightSampleBuffer.fill(0);
-        if (this._configuration) {
-            this._leftProcessorState = createSpectrumProcessorState(this._configuration);
-            this._rightProcessorState = createSpectrumProcessorState(this._configuration);
-        }
-        this._workingFrame.fill(0);
-        this._lastAnalyzedTotalFrames = 0;
-    }
-
-    _configureSpectrum(sampleRate) {
-        const configuration = createSpectrumConfiguration(sampleRate);
-        const captureFramesPerTick = Math.ceil(
-            sampleRate * WEB_AUDIO_UPDATE_INTERVAL_MS / 1000
-        );
-        const ringCapacity = configuration.pcmSampleCount + captureFramesPerTick * 2;
-
-        this._configuration = configuration;
-        this._pcmRing = new StereoPcmRing(ringCapacity);
-        this._leftSampleBuffer = new Float32Array(configuration.pcmSampleCount);
-        this._rightSampleBuffer = new Float32Array(configuration.pcmSampleCount);
-        this._resetSpectrumState();
     }
 
     _startPipeline() {
@@ -1864,10 +1474,10 @@ class WebAudioVisualizerCapture {
             return;
         }
 
-        let sampleRate = 0;
         try {
-            sampleRate = detectPulseDefaultSinkSampleRate();
-            this._configureSpectrum(sampleRate);
+            const sampleRate = detectPulseDefaultSinkSampleRate();
+            this._sampleRate = sampleRate;
+            this._spectrum = DisplayConsumer.AudioSpectrum.new(sampleRate);
             this._pipeline = Gst.parse_launch(
                 'pulsesrc device=@DEFAULT_MONITOR@ client-name=VividWallpaperVisualizer ' +
                 `do-timestamp=true latency-time=${WEB_AUDIO_CAPTURE_LATENCY_US} ` +
@@ -1894,7 +1504,7 @@ class WebAudioVisualizerCapture {
         this._bus.add_signal_watch();
         this._busSignalIds = [
             this._bus.connect('message::error', (_bus, message) => {
-                let details = '';
+                let details;
                 try {
                     const [error, debugInfo] = message.parse_error();
                     details = error?.message ?? String(error ?? '');
@@ -1933,7 +1543,18 @@ class WebAudioVisualizerCapture {
                 GLib.PRIORITY_DEFAULT,
                 WEB_AUDIO_UPDATE_INTERVAL_MS,
                 () => {
-                    this._scheduleSpectrumProcessing();
+                    const frame = this._spectrum.read();
+                    if (frame) {
+                        this._lastSpectrumAtUs = GLib.get_monotonic_time();
+                        this._emitFrame(frame);
+                    } else if (this._lastSpectrumAtUs !== null &&
+                        GLib.get_monotonic_time() - this._lastSpectrumAtUs >= WEB_AUDIO_CAPTURE_TIMEOUT_US) {
+                        // The renderer keeps analyzing its last snapshot until we replace it.
+                        // Retire it once and discard the PCM tail before a short packet resumes.
+                        this._lastSpectrumAtUs = null;
+                        this._spectrum = DisplayConsumer.AudioSpectrum.new(this._sampleRate);
+                        this._emitFrame(buildSilentWebAudioFrame());
+                    }
                     return GLib.SOURCE_CONTINUE;
                 }
             );
@@ -1941,7 +1562,7 @@ class WebAudioVisualizerCapture {
     }
 
     _pullAvailableAudioSamples() {
-        if (!this._appsink || !this._configuration || !this._pcmRing)
+        if (!this._appsink || !this._spectrum)
             return;
 
         while (true) {
@@ -1952,9 +1573,9 @@ class WebAudioVisualizerCapture {
             const caps = sample.get_caps?.();
             const structure = caps?.get_structure?.(0);
             const negotiatedRate = Number(structure?.get_value?.('rate') ?? 0);
-            if (negotiatedRate !== this._configuration.sampleRate) {
+            if (negotiatedRate !== this._sampleRate) {
                 log(
-                    `audio sample rate changed expected=${this._configuration.sampleRate} ` +
+                    `audio sample rate changed expected=${this._sampleRate} ` +
                     `negotiated=${negotiatedRate}`
                 );
                 this._scheduleRestart();
@@ -1966,67 +1587,15 @@ class WebAudioVisualizerCapture {
                 continue;
 
             const [mapped, mapInfo] = buffer.map(Gst.MapFlags.READ);
-            if (!mapped || !mapInfo?.data || mapInfo.size < Float32Array.BYTES_PER_ELEMENT) {
-                if (mapped)
-                    buffer.unmap(mapInfo);
+            if (!mapped)
                 continue;
-            }
-
-            const interleaved = new Float32Array(
-                mapInfo.data.buffer,
-                mapInfo.data.byteOffset,
-                Math.floor(mapInfo.size / Float32Array.BYTES_PER_ELEMENT)
-            );
-            this._pcmRing.appendInterleaved(interleaved, Math.floor(interleaved.length / 2));
-            buffer.unmap(mapInfo);
-        }
-    }
-
-    _scheduleSpectrumProcessing() {
-        if (this._processingSourceId || !this._pcmRing ||
-            this._pcmRing.totalFrames === this._lastAnalyzedTotalFrames)
-            return;
-
-        this._processingSourceId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            this._processingSourceId = 0;
             try {
-                this._processLatestAudioWindow();
-            } catch (error) {
-                log(`audio sample processing failed: ${error}`);
+                if (mapInfo.size)
+                    this._spectrum.append(mapInfo.data);
+            } finally {
+                buffer.unmap(mapInfo);
             }
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
-    _processLatestAudioWindow() {
-        if (!this._configuration || !this._pcmRing ||
-            !this._leftProcessorState || !this._rightProcessorState)
-            return;
-
-        const snapshotTotalFrames = this._pcmRing.totalFrames;
-        this._pcmRing.copyLatest(
-            this._leftSampleBuffer,
-            this._rightSampleBuffer
-        );
-
-        const leftValues = processSpectrumFrame(
-            this._leftSampleBuffer,
-            this._leftProcessorState,
-            this._configuration
-        );
-        const rightValues = processSpectrumFrame(
-            this._rightSampleBuffer,
-            this._rightProcessorState,
-            this._configuration
-        );
-        const normalized = this._workingFrame;
-        for (let i = 0; i < WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL; i++) {
-            normalized[i] = leftValues[i];
-            normalized[i + WEB_AUDIO_OUTPUT_BANDS_PER_CHANNEL] = rightValues[i];
         }
-
-        this._emitFrame(normalized);
-        this._lastAnalyzedTotalFrames = snapshotTotalFrames;
     }
 
     _emitFrame(frame) {
@@ -2036,6 +1605,8 @@ class WebAudioVisualizerCapture {
     }
 
     _scheduleRestart() {
+        if (this._lastSpectrumAtUs !== null)
+            this._emitFrame(buildSilentWebAudioFrame());
         this._teardownPipeline();
         if (!this._shouldRun || this._restartSourceId)
             return;
@@ -2071,13 +1642,8 @@ class WebAudioVisualizerCapture {
             this._analysisSourceId = 0;
         }
 
-        if (this._processingSourceId) {
-            GLib.source_remove(this._processingSourceId);
-            this._processingSourceId = 0;
-        }
-
-        this._pcmRing?.reset();
-        this._lastAnalyzedTotalFrames = 0;
+        this._spectrum = null;
+        this._lastSpectrumAtUs = null;
 
         if (this._bus) {
             this._busSignalIds.forEach(signalId => {
@@ -2164,9 +1730,7 @@ class MediaRuntimeBridge {
 class OutputWindow {
     constructor(app, monitorInfo) {
         this._app = app;
-        this.monitorIndex = monitorInfo.monitorIndex;
-        this.consumerOutputId = monitorInfo.consumerOutputId;
-        this.layoutOutputCount = monitorInfo.layoutOutputCount;
+        Object.assign(this, monitorInfo);
         this.backendOutputId = null;
         this._bufferGenerations = new Map();
         this._currentGeneration = null;
@@ -2176,34 +1740,15 @@ class OutputWindow {
         this._onBindFailed = null;
         this.paintable = DisplayConsumer.BufferPaintable.new();
 
-        this.geometry = {
-            x: monitorInfo.x,
-            y: monitorInfo.y,
-            width: monitorInfo.logicalWidth,
-            height: monitorInfo.logicalHeight,
-        };
-        this.scale = monitorInfo.scale;
-        this.logicalWidth = monitorInfo.logicalWidth;
-        this.logicalHeight = monitorInfo.logicalHeight;
-        this.physicalWidth = monitorInfo.physicalWidth;
-        this.physicalHeight = monitorInfo.physicalHeight;
-        this.refreshRate = monitorInfo.refreshRate;
-        this.displayKey = monitorInfo.displayKey;
-        this.displayName = monitorInfo.displayName;
         this.picture = null;
         this.window = null;
         this._windowRealizeId = 0;
     }
 
-    ensureWindow() {
-        if (this.window)
-            return;
-
+    _createWindow() {
         this.picture = new Gtk.Picture({
             can_shrink: true,
             content_fit: Gtk.ContentFit.FILL,
-            width_request: this.logicalWidth,
-            height_request: this.logicalHeight,
         });
         this.picture.set_paintable(this.paintable);
         this.picture.set_can_target(false);
@@ -2213,13 +1758,35 @@ class OutputWindow {
             application: this._app,
             decorated: false,
             resizable: false,
-            default_width: this.logicalWidth,
-            default_height: this.logicalHeight,
         });
         this.window.set_child(this.picture);
         this.window.set_can_target(false);
         this.window.set_can_focus(false);
+        this._windowRealizeId = this.window.connect('realize', () => this._onRealize());
+        this.window.set_focus_on_map?.(false);
+        this._placeWindow();
+        this.window.present();
+    }
 
+    updateMonitor(info) {
+        const moved = this.x !== info.x || this.y !== info.y;
+        const resized = this.logicalWidth !== info.logicalWidth || this.logicalHeight !== info.logicalHeight;
+        const changed = moved || resized || this.scale !== info.scale ||
+            this.physicalWidth !== info.physicalWidth || this.physicalHeight !== info.physicalHeight ||
+            this.refreshRate !== info.refreshRate || this.displayName !== info.displayName;
+        Object.assign(this, info);
+        // Mutter can keep a minimized fullscreen surface on its old monitor
+        // after the layout shifts. Remap just that window, keeping its texture.
+        if (this.window && moved) {
+            this._destroyWindow('monitor-moved');
+            this._createWindow();
+        } else if (this.window && resized) {
+            this._placeWindow();
+        }
+        return changed;
+    }
+
+    _placeWindow() {
         /*
          * Match the legacy renderer-window contract: the GTK helper
          * window is only a compositor-side source for Clutter.Clone, while the
@@ -2236,12 +1803,12 @@ class OutputWindow {
             keepAtBottom: true,
             keepMinimized: true,
             keepPosition: true,
-            position: [this.geometry.x, this.geometry.y],
+            position: [this.x, this.y],
         };
         this.window.set_title(`${TITLE_PREFIX}${JSON.stringify(state)}|${this.monitorIndex}`);
-        this._windowRealizeId = this.window.connect('realize', () => this._onRealize());
+        this.picture.set_size_request(this.logicalWidth, this.logicalHeight);
         this.window.set_size_request(this.logicalWidth, this.logicalHeight);
-        this.window.set_focus_on_map?.(false);
+        this.window.set_default_size(this.logicalWidth, this.logicalHeight);
 
         /*
          * Bind the window to its target monitor before the first map
@@ -2252,10 +1819,9 @@ class OutputWindow {
          * wrong monitor, which is exactly when LiveWallpaper picks its clone
          * source; a helper for monitor 0 could then be cloned onto monitor 1.
          */
-        const gdkMonitor = this._findGdkMonitor();
+        const gdkMonitor = findGdkMonitor(this.window.get_display(), this);
         if (gdkMonitor)
             this.window.fullscreen_on_monitor(gdkMonitor);
-        this.window.present();
     }
 
     setBindFailedReporter(callback) {
@@ -2282,8 +1848,8 @@ class OutputWindow {
             [J.REGISTER_OUTPUT.consumerOutputId]: this.consumerOutputId,
             [J.REGISTER_OUTPUT.monitorIndex]: this.monitorIndex,
             [J.REGISTER_OUTPUT.layoutOutputCount]: this.layoutOutputCount,
-            [J.REGISTER_OUTPUT.x]: this.geometry.x,
-            [J.REGISTER_OUTPUT.y]: this.geometry.y,
+            [J.REGISTER_OUTPUT.x]: this.x,
+            [J.REGISTER_OUTPUT.y]: this.y,
             [J.REGISTER_OUTPUT.width]: this.logicalWidth,
             [J.REGISTER_OUTPUT.height]: this.logicalHeight,
             [J.REGISTER_OUTPUT.scale]: this.scale,
@@ -2298,7 +1864,6 @@ class OutputWindow {
     }
 
     bindBuffers(payload, bindJson, fdList) {
-        this.ensureWindow();
         this.unbindGeneration(payload.generation, {logMissing: false});
 
         const generation = {
@@ -2354,7 +1919,6 @@ class OutputWindow {
             this.deactivate();
             return;
         }
-        this.ensureWindow();
         const source = payload.source ?? {};
         const destination = payload.destination ?? {};
         const clear = Array.isArray(payload.clearColor) ? payload.clearColor : [0, 0, 0, 1];
@@ -2426,8 +1990,6 @@ class OutputWindow {
     }
 
     showFrame(frame, fdList) {
-        let acquireFd = takeFrameFd(fdList, 0, 'acquire sync_file');
-        let releaseFd = takeFrameFd(fdList, 1, 'release syncobj');
         const frameStartUsec = GLib.get_monotonic_time();
         const previousFrameUsec = this._lastFrameUsec;
         const frameIntervalUsec = previousFrameUsec > 0 ? frameStartUsec - previousFrameUsec : 0;
@@ -2436,65 +1998,38 @@ class OutputWindow {
             log(`output ${this.backendOutputId}: FRAME_READY has no texture ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex} ` +
                 `known-generations=${formatGenerationKeys(this._bufferGenerations)}`);
-            closeDisplayConsumerFd(acquireFd);
-            closeDisplayConsumerFd(releaseFd);
-            return;
-        }
-        if (acquireFd < 0 || releaseFd < 0) {
-            closeDisplayConsumerFd(acquireFd);
-            if (releaseFd >= 0)
-                this._signalReleaseSyncobj(generation, releaseFd, 'missing-frame-fd');
-            closeDisplayConsumerFd(releaseFd);
-            log(`output ${this.backendOutputId}: FRAME_READY rejected because explicit sync fds are incomplete`);
             return;
         }
         if (!generation.configured) {
-            this._signalReleaseSyncobj(generation, releaseFd, 'pending-config');
-            closeDisplayConsumerFd(acquireFd);
-            closeDisplayConsumerFd(releaseFd);
+            this._signalReleaseSyncobj(generation, fdList.peek_fds()[1], 'pending-config');
             log(`output ${this.backendOutputId}: FRAME_READY rejected before SET_CONFIG ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex}`);
             return;
         }
 
-        let textureRefreshUsec = 0;
+        let textureRefreshUsec;
         try {
             const textureStartUsec = GLib.get_monotonic_time();
-            if (generation.payload?.presentationPath !== 'shadow-copy')
-                throw new Error(`unsupported presentation path: ${generation.payload?.presentationPath ?? '(missing)'}`);
-            if (typeof this.paintable.show_frame_with_sync !== 'function')
-                throw new Error('display paintable lacks show_frame_with_sync for shadow-copy');
-            /*
-             * Match waywallen's DMABUF_RELAY: the display module imports the
-             * acquire sync_file as a temporary Vulkan semaphore, waits in the
-             * blit submit, and signals the release syncobj after the shadow copy
-             * fence completes. Ownership of both fds transfers here.
-             */
-            const displayConsumerAcquireFd = acquireFd;
-            const displayConsumerReleaseFd = releaseFd;
-            acquireFd = -1;
-            releaseFd = -1;
-            this.paintable.show_frame_with_sync(
-                frame.generation,
-                frame.bufferIndex,
-                displayConsumerAcquireFd,
-                displayConsumerReleaseFd
-            );
+            // The blitter consumes both descriptors even when submission fails.
+            // Leave rejected frames in the list for the receiver to close.
+            const [acquireFd, releaseFd] = fdList.steal_fds();
+            this.paintable.show_frame_with_sync(frame.generation, frame.bufferIndex, acquireFd, releaseFd);
             textureRefreshUsec = GLib.get_monotonic_time() - textureStartUsec;
             this._currentGeneration = Number(frame.generation);
         } catch (error) {
             log(`output ${this.backendOutputId}: display paintable refresh failed ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex}: ${error}`);
-            if (releaseFd >= 0)
-                this._signalReleaseSyncobj(generation, releaseFd, 'paintable-refresh-failed');
-            closeDisplayConsumerFd(releaseFd);
             this._reportBindFailed(generation.payload, error, 2, frame.bufferIndex);
             this.unbindGeneration(frame.generation, {logMissing: false, logSuccess: false});
             return;
         }
-        closeDisplayConsumerFd(acquireFd);
-        closeDisplayConsumerFd(releaseFd);
         this._lastFrameUsec = frameStartUsec;
+
+        // Shell clones a mapped window immediately. Keep the desktop visible
+        // until the first successful copy gives the paintable a texture. A
+        // dropped frame can complete the sync handshake without publishing one.
+        if (!this.window && this.paintable.get_intrinsic_width() > 0)
+            this._createWindow();
 
         this._maybeLogFrameTiming(frame, {
             frameStartUsec,
@@ -2656,37 +2191,35 @@ class OutputWindow {
             log(`output ${this.monitorIndex}: failed to make helper window input-transparent: ${error}`);
         }
     }
+}
 
-    /*
-     * The Gdk monitor list order is not guaranteed to match the Shell monitor
-     * index this output was registered with, so match by monitor origin first
-     * and only fall back to positional indexing.
-     */
-    _findGdkMonitor() {
-        const display = this.window?.get_display?.() ?? Gdk.Display.get_default();
-        const monitors = display?.get_monitors?.();
-        const nItems = monitors?.get_n_items?.() ?? 0;
-        for (let i = 0; i < nItems; i++) {
-            const monitor = monitors.get_item(i);
-            if (!monitor)
-                continue;
-            const geometry = monitor.get_geometry();
-            if (geometry.x === this.geometry.x && geometry.y === this.geometry.y)
-                return monitor;
+function monitorLayout(display, layout) {
+    const monitors = [];
+    if (Array.isArray(layout)) {
+        for (const [index, payload] of layout.entries())
+            monitors.push(monitorInfoFromPayload(payload, index, display));
+    } else {
+        const gdkMonitors = display.get_monitors();
+        for (let i = 0; i < gdkMonitors.get_n_items(); i++) {
+            const monitor = gdkMonitors.get_item(i);
+            if (monitor)
+                monitors.push(monitorInfoFromGdkMonitor(monitor, i));
         }
-        if (this.monitorIndex >= 0 && this.monitorIndex < nItems)
-            return monitors.get_item(this.monitorIndex);
-        return null;
     }
+
+    log(`monitor layout count=${monitors.length}`);
+    return monitors;
 }
 
 class DisplayConnection {
-    constructor(app, opts, outputs) {
+    constructor(app, opts, monitors) {
         this._app = app;
         this._opts = opts;
-        this._outputs = outputs;
-        this._outputsByConsumerId = new Map(outputs.map(output => [output.consumerOutputId, output]));
+        this._outputs = [];
+        this._outputsByConsumerId = new Map();
+        this._pendingLayout = null;
         this._outputsByBackendId = new Map();
+        this._producerRenderNode = null;
         this._socketClient = null;
         this._connection = null;
         this._output = null;
@@ -2703,15 +2236,44 @@ class DisplayConnection {
         this._reconnectSourceId = 0;
         this._applicationHoldAcquired = false;
         this._lastWindowState = null;
-        this._lastMediaState = defaultMediaStatePayload();
-        this._lastAudioSamples = buildSilentWebAudioFrame();
         this._negotiatedVersion = PROTOCOL_VERSION;
         this._mediaRuntime = new MediaRuntimeBridge({
             onMediaState: payload => this.sendMediaState(payload),
             onAudioSamples: samples => this.sendAudioSamples(samples),
         });
-        for (const output of this._outputs)
-            output.setBindFailedReporter(payload => this._sendBindFailed(payload));
+        this._applyLayout(monitors);
+    }
+
+    _applyLayout(monitors) {
+        // A display connection can add and resize outputs. Removing one or
+        // changing the connector behind an ID requires new registrations.
+        // BYE lets the receiver drain the final frame releases before reconnect.
+        if (this._connection && (this._pendingLayout || this._outputs.some((output, i) =>
+            output.displayKey !== monitors[i]?.displayKey ||
+            output.consumerOutputId !== monitors[i]?.consumerOutputId))) {
+            if (!this._pendingLayout)
+                this._queueFrame(encodeFrame(VIVID_DISPLAY_REQ_BYE));
+            this._pendingLayout = monitors;
+            return;
+        }
+
+        this._outputsByConsumerId.clear();
+        this._outputs = monitors.map((info, i) => {
+            let output = this._connection && this._outputs[i];
+            if (!output) {
+                output = new OutputWindow(this._app, info);
+                output.setBindFailedReporter(payload => this._sendBindFailed(payload));
+                if (this._connection)
+                    this._sendRegisterOutput(output);
+            } else if (output.updateMonitor(info)) {
+                this._queueFrame(encodeJsonFrame(VIVID_DISPLAY_REQ_UPDATE_OUTPUT, {
+                    ...output.outputPayload(),
+                    [J.UPDATE_OUTPUT.outputId]: output.backendOutputId ?? 0,
+                }));
+            }
+            this._outputsByConsumerId.set(output.consumerOutputId, output);
+            return output;
+        });
     }
 
     start() {
@@ -2722,6 +2284,8 @@ class DisplayConnection {
 
     stop() {
         this._clearReconnect();
+        if (this._producerRenderNode)
+            this._receiver?.drain(this._producerRenderNode);
         this._mediaRuntime.stop();
         try {
             this._cancellable.cancel();
@@ -2758,7 +2322,9 @@ class DisplayConnection {
         if (!message || typeof message !== 'object')
             return;
 
-        if (message.type === 'pointer') {
+        if (message.type === 'outputs' && Array.isArray(message.outputs)) {
+            this._applyLayout(monitorLayout(Gdk.Display.get_default(), message.outputs));
+        } else if (message.type === 'pointer') {
             this._sendPointerEvent(message.event);
         } else if (message.type === 'window-state') {
             this._lastWindowState = message.payload ?? {};
@@ -2859,6 +2425,7 @@ class DisplayConnection {
         for (const output of this._outputs)
             output.clear();
         this._outputsByBackendId.clear();
+        this._producerRenderNode = null;
 
         try {
             this._connection?.close(null);
@@ -2873,15 +2440,19 @@ class DisplayConnection {
         this._suppressedSocketDiagnostics = 0;
         this._coalescedPointerMotionCount = 0;
 
-        if (reconnect)
+        if (reconnect && this._pendingLayout) {
+            this._applyLayout(this._pendingLayout);
+            this._pendingLayout = null;
+            this._connect();
+        } else if (reconnect) {
             this._scheduleReconnect();
+        }
     }
 
     sendMediaState(payload) {
-        this._lastMediaState = normalizeMediaStatePayload(payload);
-        let frame = null;
+        let frame;
         try {
-            frame = encodeJsonFrame(REQ_MEDIA_STATE, this._lastMediaState);
+            frame = encodeJsonFrame(REQ_MEDIA_STATE, normalizeMediaStatePayload(payload));
         } catch (error) {
             log(`media state encode failed: ${error}`);
             return false;
@@ -2891,12 +2462,11 @@ class DisplayConnection {
     }
 
     sendAudioSamples(samples) {
-        this._lastAudioSamples = normalizeAudioSamplesPayload(samples);
-        const count = this._lastAudioSamples.length;
+        const normalized = normalizeAudioSamplesPayload(samples);
         const timeUsec = GLib.get_monotonic_time();
-        let frame = null;
+        let frame;
         try {
-            const body = encodeAudioSamplesBin(count, timeUsec, this._lastAudioSamples);
+            const body = encodeAudioSamplesBin(normalized.length, timeUsec, normalized);
             frame = encodeFrame(REQ_AUDIO_SAMPLES_BIN, body);
         } catch (error) {
             log(`audio samples encode failed: ${error}`);
@@ -3044,7 +2614,7 @@ class DisplayConnection {
     }
 
     _queueFrame(bytes, options = {}) {
-        if (!this._output)
+        if (!this._output || this._pendingLayout)
             return false;
 
         const queueKey = options.queueKey ?? null;
@@ -3097,7 +2667,8 @@ class DisplayConnection {
         if (!this._output || this._writePending || this._writeQueue.length === 0)
             return;
 
-        const item = this._writeQueue[0];
+        // Leave only unsent frames in the queue for pointer coalescing.
+        const item = this._writeQueue.shift();
         this._writePending = true;
         const writeStartUsec = GLib.get_monotonic_time();
         this._output.write_all_async(item.bytes, GLib.PRIORITY_DEFAULT, this._cancellable, (stream, result) => {
@@ -3106,7 +2677,6 @@ class DisplayConnection {
 
             try {
                 stream.write_all_finish(result);
-                this._writeQueue.shift();
             } catch (error) {
                 log(`socket write failed: ${error}`);
                 this._closeConnection(true);
@@ -3217,6 +2787,8 @@ class DisplayConnection {
             return;
         }
 
+        // All outputs on the connection share the producer's synchronization device.
+        this._producerRenderNode = payload.producerRenderNode;
         output.bindBuffers(payload, decoded.text, fdList);
     }
 
@@ -3232,10 +2804,9 @@ class DisplayConnection {
     }
 
     _handleFrameReady(frame, fdList) {
-        const fdCount = fdList?.get_length?.() ?? 0;
+        const fdCount = fdList.get_length();
         if (fdCount !== FRAME_READY_FD_COUNT) {
             log(`FRAME_READY invalid explicit sync fd count=${fdCount} expected=${FRAME_READY_FD_COUNT}`);
-            closeFrameFdList(fdList);
             return;
         }
         const output = this._outputsByBackendId.get(Number(frame.outputId));
@@ -3243,7 +2814,6 @@ class DisplayConnection {
             log(`FRAME_READY for unknown output=${frame.outputId} ` +
                 `generation=${frame.generation} buffer=${frame.bufferIndex} ` +
                 `known-outputs=${[...this._outputsByBackendId.keys()].join(',') || '(none)'}`);
-            closeFrameFdList(fdList);
             return;
         }
         output.showFrame(frame, fdList);
@@ -3298,8 +2868,8 @@ class StdinBridge {
 
     _readNext() {
         this._stream.read_line_async(GLib.PRIORITY_DEFAULT, this._cancellable, (stream, result) => {
-            let line = null;
-            let length = 0;
+            let line;
+            let length;
             try {
                 [line, length] = stream.read_line_finish_utf8(result);
             } catch (error) {
@@ -3309,7 +2879,8 @@ class StdinBridge {
             }
 
             if (line === null || length === 0) {
-                log('stdin closed');
+                // The pipe also closes when Shell exits without disabling the extension.
+                app.quit();
                 return;
             }
 
@@ -3327,11 +2898,18 @@ class StdinBridge {
 const opts = parseArgs(ARGV);
 const app = new Gtk.Application({
     application_id: APPLICATION_ID,
-    flags: Gio.ApplicationFlags.FLAGS_NONE,
+    // A new extension instance owns its own stdin and display connection
+    // even if the previous helper is still releasing its last frame.
+    flags: Gio.ApplicationFlags.NON_UNIQUE,
 });
 
 let displayConnection = null;
 let stdinBridge = null;
+
+GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, SIGTERM, () => {
+    app.quit();
+    return GLib.SOURCE_REMOVE;
+});
 
 app.connect('activate', application => {
     const display = Gdk.Display.get_default();
@@ -3341,41 +2919,14 @@ app.connect('activate', application => {
         return;
     }
 
-    const outputs = [];
-
-    if (Array.isArray(opts.outputs) && opts.outputs.length > 0) {
-        log(`Shell monitor layout count=${opts.outputs.length}`);
-        for (let i = 0; i < opts.outputs.length; i++) {
-            const info = monitorInfoFromPayload(opts.outputs[i], i, display);
-            log(`Shell monitor[${info.monitorIndex}] consumerOutputId=${info.consumerOutputId} ` +
-                `${info.logicalWidth}x${info.logicalHeight}+${info.x}+${info.y} ` +
-                `scale=${info.scale} physical=${info.physicalWidth}x${info.physicalHeight} ` +
-                `refresh=${info.refreshRate} name=${info.displayName || '(unnamed)'}`);
-            outputs.push(new OutputWindow(application, info));
-        }
-    } else {
-        const monitors = display.get_monitors();
-        log(`GDK monitor count=${monitors.get_n_items()}`);
-        for (let i = 0; i < monitors.get_n_items(); i++) {
-            const monitor = monitors.get_item(i);
-            if (monitor) {
-                const info = monitorInfoFromGdkMonitor(monitor, i);
-                log(`GDK monitor[${info.monitorIndex}] consumerOutputId=${info.consumerOutputId} ` +
-                    `${info.logicalWidth}x${info.logicalHeight}+${info.x}+${info.y} ` +
-                    `scale=${info.scale} physical=${info.physicalWidth}x${info.physicalHeight} ` +
-                    `refresh=${info.refreshRate} name=${info.displayName || '(unnamed)'}`);
-                outputs.push(new OutputWindow(application, info));
-            }
-        }
-    }
-
-    if (outputs.length === 0) {
+    const monitors = monitorLayout(display, opts.outputs);
+    if (monitors.length === 0) {
         log('no monitor layout available');
         application.quit();
         return;
     }
 
-    displayConnection = new DisplayConnection(application, opts, outputs);
+    displayConnection = new DisplayConnection(application, opts, monitors);
     displayConnection.start();
     stdinBridge = new StdinBridge(displayConnection);
     stdinBridge.start();

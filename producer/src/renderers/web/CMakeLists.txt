@@ -70,6 +70,8 @@ add_executable(vivid-web-renderer
   vivid_web_producer.cpp
   vivid_web_vulkan_route.cpp
   ../../graphics/vivid_gpu_devices.c
+  ../../graphics/vivid_vulkan_dmabuf_import.c
+  ../../graphics/vivid_vulkan_transfer.cpp
   ../../renderer_host/vivid_renderer_frame_pump.c
   ../../renderer_host/vivid_renderer_host.c
   ../../renderer_host/vivid_renderer_release_timeline.c
@@ -98,7 +100,7 @@ target_include_directories(vivid-web-renderer PRIVATE
 # -fno-rtti matches the libcef_dll_wrapper build so polymorphic CEF classes
 # never need typeinfo symbols the wrapper does not emit.
 target_compile_options(vivid-web-renderer PRIVATE
-  -fno-rtti
+  $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
   ${GLIB_CFLAGS_OTHER}
   ${GIO_CFLAGS_OTHER}
   ${JSON_GLIB_CFLAGS_OTHER}

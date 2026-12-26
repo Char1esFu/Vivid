@@ -11,7 +11,6 @@
 #include "vivid_producer_config.h"
 #include "vivid_renderer_registry.h"
 #include "../graphics/vivid_gpu_devices.h"
-#include "../renderer_api/vivid_renderer_release_gate.h"
 
 #include <glib.h>
 
@@ -21,6 +20,12 @@
 #define VIVID_PRODUCER_RENDERER_DMABUF_MAX_CAPS 64u
 
 typedef struct _VividProducerRenderer VividProducerRenderer;
+
+typedef struct
+{
+    guint64 time_usec;
+    gfloat values[VIVID_RENDERER_MAX_AUDIO_SAMPLES];
+} VividProducerAudioSamples;
 
 typedef void (*VividProducerRendererProgressFunc)(
     VividProducerRenderer* renderer,
@@ -121,10 +126,9 @@ typedef enum
 VividProducerRenderer* vivid_producer_renderer_new(
     const VividRendererRegistry* registry,
     const gchar* route_id);
-VividProducerRenderer* vivid_producer_renderer_new_from_gpu_devices(
-    const VividRendererRegistry* registry,
-    const gchar* route_id,
-    const VividGpuDeviceList* gpu_devices);
+VividProducerRenderer* vivid_producer_renderer_new_for_output(
+    const VividProducerRenderer* root,
+    const gchar* route_id);
 void                    vivid_producer_renderer_free(VividProducerRenderer* renderer);
 VividProducerRenderer* vivid_producer_renderer_ref(VividProducerRenderer* renderer);
 
@@ -139,14 +143,15 @@ void vivid_producer_renderer_set_playback_stopped(VividProducerRenderer* rendere
 void vivid_producer_renderer_set_media_state_json(VividProducerRenderer* renderer,
                                                    const gchar*            media_state_json);
 void vivid_producer_renderer_set_audio_samples(VividProducerRenderer* renderer,
-                                                GVariant*               audio_samples);
+                                                const VividProducerAudioSamples* samples);
 guint64 vivid_producer_renderer_generation(VividProducerRenderer* renderer);
 const gchar* vivid_producer_renderer_project_path(VividProducerRenderer* renderer);
 const gchar* vivid_producer_renderer_user_properties_json(VividProducerRenderer* renderer);
-void vivid_producer_renderer_set_target_extent(VividProducerRenderer* renderer,
-                                                guint32 width,
-                                                guint32 height,
-                                                gdouble scale);
+/* Returns TRUE when the current buffer pool needs renegotiation. */
+gboolean vivid_producer_renderer_set_target_extent(VividProducerRenderer* renderer,
+                                                    guint32 width,
+                                                    guint32 height,
+                                                    gdouble scale);
 gboolean vivid_producer_renderer_is_waiting_for_unbind(
     VividProducerRenderer* renderer);
 /*
@@ -233,8 +238,6 @@ void vivid_producer_renderer_clear_startup_error(
 gboolean vivid_producer_renderer_request_dmabuf_frame(VividProducerRenderer* renderer,
                                                        const gchar*            reason);
 void vivid_producer_renderer_buffer_set_clear(VividProducerRendererBufferSet* set);
-void vivid_producer_renderer_set_release_gate(VividProducerRenderer*         renderer,
-                                               const VividRendererReleaseGate* gate);
 
 gboolean vivid_producer_renderer_get_clear_rgba(VividProducerRenderer* renderer,
                                                  gfloat                 rgba[4]);

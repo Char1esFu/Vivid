@@ -15,13 +15,13 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 include(GNUInstallDirs)
 
 find_package(PkgConfig REQUIRED)
-find_package(Vulkan QUIET)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(WAYLAND_CURSOR REQUIRED IMPORTED_TARGET wayland-cursor)
 pkg_check_modules(WAYLAND_EGL REQUIRED IMPORTED_TARGET wayland-egl)
 pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
+pkg_check_modules(DRM REQUIRED IMPORTED_TARGET libdrm)
 pkg_check_modules(GLESV2 REQUIRED IMPORTED_TARGET glesv2)
 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
 pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
@@ -122,6 +122,9 @@ vivid_wayland_protocol(
 set(VIVID_LAYER_SHELL_TARGET vivid-layer-shell-consumer)
 
 add_executable(${VIVID_LAYER_SHELL_TARGET}
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common/vivid_drm_sync.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common/vivid_gbm.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common/vivid_egl_dmabuf.c"
     src/vivid_wayland_main.c
     src/vivid_wayland_app.c
     src/vivid_wayland_input.c
@@ -143,6 +146,7 @@ add_executable(${VIVID_LAYER_SHELL_TARGET}
 
 target_include_directories(${VIVID_LAYER_SHELL_TARGET} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common"
     "${WAYLAND_GEN_DIR}"
     "${VIVID_PROTOCOL_DIR}"
 )
@@ -151,12 +155,8 @@ target_compile_options(${VIVID_LAYER_SHELL_TARGET} PRIVATE -Wall -Wextra -Wpedan
 target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE
     VIVID_LAYER_SHELL_VERSION="${PROJECT_VERSION}"
 )
-if(Vulkan_FOUND)
-    target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE WW_HAVE_VULKAN)
-    target_link_libraries(${VIVID_LAYER_SHELL_TARGET} PRIVATE Vulkan::Vulkan)
-endif()
 if(GBM_FOUND)
-    target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE VIVID_WAYLAND_HAVE_GBM=1)
+    target_compile_definitions(${VIVID_LAYER_SHELL_TARGET} PRIVATE VIVID_HAVE_GBM=1)
     target_link_libraries(${VIVID_LAYER_SHELL_TARGET} PRIVATE PkgConfig::GBM)
     message(STATUS "Layer-shell consumer: GBM plane-count probe ENABLED")
 else()
@@ -169,9 +169,9 @@ target_link_libraries(${VIVID_LAYER_SHELL_TARGET} PRIVATE
     PkgConfig::WAYLAND_CURSOR
     PkgConfig::WAYLAND_EGL
     PkgConfig::EGL
+    PkgConfig::DRM
     PkgConfig::GLESV2
     PkgConfig::JSONC
-    ${CMAKE_DL_LIBS}
     m
 )
 target_link_options(${VIVID_LAYER_SHELL_TARGET} PRIVATE -Wl,--as-needed)

@@ -11,17 +11,22 @@ vivid_display_consumer_deps = [
   dependency('gtk4', version: '>=4.14'),
   dependency('libdrm'),
   dependency('vulkan'),
+  meson.get_compiler('c').find_library('m'),
 ]
 
 vivid_display_consumer_sources = files(
+  '../../../common/vivid_audio_spectrum.c',
+  '../../../common/vivid_drm_sync.c',
+  '../../../common/vivid_vulkan_backend.c',
+  '../../../common/vivid_vulkan_blit.c',
+  'vivid_display_consumer_audio_spectrum.c',
   'vivid_display_consumer_buffer_paintable.c',
   'vivid_display_consumer_dmabuf_texture.c',
   'vivid_display_consumer_receiver.c',
-  'vivid_display_consumer_vulkan_backend.c',
-  'vivid_display_consumer_vulkan_blit.c',
 )
 
 vivid_display_consumer_headers = files(
+  'vivid_display_consumer_audio_spectrum.h',
   'vivid_display_consumer_buffer_paintable.h',
   'vivid_display_consumer_dmabuf_texture.h',
   'vivid_display_consumer_receiver.h',
@@ -33,6 +38,7 @@ vivid_display_consumer_lib = library(
   include_directories: [
     vivid_display_consumer_inc,
     vivid_display_protocol_inc,
+    include_directories('../../../common'),
   ],
   dependencies: vivid_display_consumer_deps,
   c_args: [

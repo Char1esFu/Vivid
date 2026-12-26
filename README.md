@@ -17,12 +17,13 @@ page. Use the assets attached to a release, not the artifact ZIPs from the
 Actions page. Release assets are already unpacked into installable files.
 
 Choose `x86_64` for 64-bit Intel/AMD systems or `aarch64` for 64-bit Arm
-systems. `uname -m` prints the architecture of the current system. Each Vivid
-installation needs the Flatpak producer and one consumer matching the desktop:
+systems. `uname -m` prints the architecture of the current system. Choose one
+producer (AppImage or Flatpak) and one consumer matching the desktop.
 
 | Desktop | Release asset |
 | --- | --- |
-| Producer and controller | `io.github.ayasa520.Vivid-<version>-<arch>.flatpak` |
+| Producer and controller (AppImage) | `Vivid-<version>-<arch>.AppImage` |
+| Producer and controller (Flatpak) | `io.github.ayasa520.Vivid-<version>-<arch>.flatpak` |
 | GNOME Shell | `vivid-consumer-gnome-<version>-<arch>.zip` |
 | KDE Plasma | `vivid-consumer-kde-<version>-<arch>.zip` |
 | Hyprland, Sway, niri, and other layer-shell compositors | `vivid-layer-shell-consumer-<version>-<arch>` |
@@ -30,7 +31,27 @@ installation needs the Flatpak producer and one consumer matching the desktop:
 The commands below use the `1.0.6` x86_64 assets as examples. Run them from the
 directory containing the downloaded files.
 
-### Producer
+### AppImage producer
+
+Make the downloaded file executable and run it. Open the controller at
+[localhost:8765](http://127.0.0.1:8765/). Quit any running Vivid producer first,
+as both packages use the same display socket and WebUI port.
+
+```sh
+chmod +x ./Vivid-1.0.6-x86_64.AppImage
+./Vivid-1.0.6-x86_64.AppImage
+```
+
+The AppImage uses the host GPU drivers and stores settings in
+`~/.config/vivid-producer` by default, separately from Flatpak.
+
+For MP4 files and videos embedded in scenes, Vivid prefers a compatible
+NVDEC or VA-API decoder on the selected GPU. NVIDIA hardware decoding needs
+CUDA and `libnvcuvid.so.1`. If the stream or device is unsupported, Vivid
+tries a software decoder, including on Jetson systems with only V4L2 decoding.
+Rendering still requires Vulkan and DMA-BUF support.
+
+### Flatpak producer
 
 Install the Flatpak bundle for the current user, then start Vivid from the
 application launcher or the command line:
@@ -147,9 +168,54 @@ models (MDLV0004 and MDLV0014):
 Both are fixed in `producer/third_party/wallpaper-scene-renderer`; use a build
 that includes the fix.
 
+## Use local video wallpapers
+
+In **Settings → Wallpaper Library**, enter a video file path or a folder containing
+MP4, M4V or MOV files. Return to Browse and select a video. Vivid plays the file
+in place, so you can keep it on a Linux drive without mounting a Steam library.
+Only files directly inside the selected folder are listed. A matching image such
+as `lake.jpg` supplies the cover for `lake.mp4`.
+
+Playback requires a GStreamer decoder that supports the video's codec and
+profile. If hardware decoding is unavailable, Vivid tries a software decoder
+such as one from `gst-libav`.
+
+## Black wallpaper after an NVIDIA driver update
+
+If Vivid reports that Flatpak did not mount the matching NVIDIA extension, run
+`flatpak update` on the host, then quit and restart Vivid. If the old kernel
+module is still running after a system upgrade, reboot before checking the extension.
+
+Run `flatpak --gl-drivers` to see the detected driver version. Compare it with
+the NVIDIA extension mounted when Vivid starts.
+
+```sh
+flatpak run --command=cat io.github.ayasa520.Vivid /.flatpak-info |
+  grep '^runtime-extensions=' | tr ';' '\n' | grep 'org.freedesktop.Platform.GL.nvidia-'
+```
+
+If the matching extension is still unavailable from your Flatpak remote, retry
+the update after publication. Vivid leaves driver and extension management to the host.
+
 ## Build
 
 Producer build artifacts are written under `producer/.build`.
+
+### AppImage
+
+Build natively on x86_64 or aarch64 Arch Linux with the dependencies in the
+[AppImage release job](.github/workflows/release.yml).
+
+```sh
+git submodule update --init --recursive
+tools/vivid.sh build appimage
+```
+
+The default output is `producer/.build/appimage/Vivid-1.0.0-<arch>.AppImage`.
+Set `VIVID_APPIMAGE_VERSION` and `VIVID_BUILD_JOBS` to override the version
+and parallel job count. The build downloads CEF, AnyLinux sharun, appimagetool
+and DwarFS. When the distribution omits the GStreamer `nvcodec` plugin, the
+build compiles it from the matching upstream release.
 
 ### Flatpak
 
@@ -227,6 +293,12 @@ tools/vivid.sh direct-run run
 
 Direct-run artifacts stay in `producer/.build/direct-run`.
 
+The video and scene builds detect hardware decoders independently of the
+software path. NVDEC needs `gstreamer-cuda-1.0` 1.26+ and `ffnvcodec` 12.0+
+at build time. VA-API needs `gstreamer-va-1.0` 1.22+ and `libva`. CMake lists
+the enabled backends under `Video decoding`. At runtime, install the matching
+GStreamer plugins (`nvcodec` or `va`) for hardware decoding.
+
 ### Desktop consumers
 
 GNOME Shell and KDE Plasma have dedicated plugins:
@@ -248,6 +320,7 @@ See `consumer/layer-shell/README.md` and `consumer/layer-shell/examples/` for Hy
 ### Clean
 
 ```sh
+tools/vivid.sh clean appimage
 tools/vivid.sh clean flatpak
 tools/vivid.sh clean direct-run
 ```

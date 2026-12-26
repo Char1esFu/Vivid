@@ -28,18 +28,19 @@ mkdir -p "${BUILD_DIR}"
 
 echo "==> Building Scene renderer worker for direct-run"
 SCENE_PRESET=release
-SCENE_TARGETS=("${VIVID_SCENE_TARGET}")
+SCENE_BUILD_ARGS=(--target "${VIVID_SCENE_TARGET}")
+DAEMON_BUILD_TESTING=OFF
 if [[ "${VIVID_CMAKE_BUILD_TYPE}" == Debug ]]; then
   SCENE_PRESET=debug
-  SCENE_TARGETS+=(VividScene scene_identity_test lockstep_contract_test)
+  DAEMON_BUILD_TESTING=ON
+  # The Debug preset enables the capture library and the native test suites.
+  # Build its default targets so new tests are included automatically.
+  SCENE_BUILD_ARGS=()
 fi
 "${CMAKE_BIN}" -S "${VIVID_SCENE_SOURCE_DIR}" --preset "${SCENE_PRESET}" \
   -B "${SCENE_BUILD_DIR}" \
   -DCMAKE_BUILD_TYPE="${VIVID_CMAKE_BUILD_TYPE}"
-# VividScene is the shared library the golden-frame capture harness loads
-# (tools/producer/golden/); scene_identity_test and lockstep_contract_test back
-# `ctest --test-dir "${SCENE_BUILD_DIR}"`.
-"${CMAKE_BIN}" --build "${SCENE_BUILD_DIR}" --target "${SCENE_TARGETS[@]}" \
+"${CMAKE_BIN}" --build "${SCENE_BUILD_DIR}" "${SCENE_BUILD_ARGS[@]}" \
   --parallel "${JOBS}" --verbose
 
 echo "==> Building Video renderer worker for direct-run"
@@ -112,8 +113,9 @@ mkdir -p "${GBM_SHIM_BUILD_DIR}"
 echo "==> Building ${PRODUCER_BIN}"
 "${CMAKE_BIN}" -S "${VIVID_PRODUCER_DAEMON_DIR}" \
   -B "${DAEMON_BUILD_DIR}" \
-  -DCMAKE_BUILD_TYPE="${VIVID_CMAKE_BUILD_TYPE}"
-"${CMAKE_BIN}" --build "${DAEMON_BUILD_DIR}" --target vivid-producer --parallel "${JOBS}" --verbose
+  -DCMAKE_BUILD_TYPE="${VIVID_CMAKE_BUILD_TYPE}" \
+  -DBUILD_TESTING="${DAEMON_BUILD_TESTING}"
+"${CMAKE_BIN}" --build "${DAEMON_BUILD_DIR}" --parallel "${JOBS}" --verbose
 "${CMAKE_BIN}" -E copy_if_different "${DAEMON_BUILD_DIR}/vivid-producer" "${PRODUCER_BIN}"
 
 echo "==> Direct-run build complete"
